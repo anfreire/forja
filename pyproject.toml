@@ -9,8 +9,14 @@ license = { text = "MIT" }
 # library is one more thing that can disagree with the decoder that matters.
 dependencies = []
 
+[project.optional-dependencies]
+# The MCP skin's SDK — the one Python dependency in the product, and opt-in.
+mcp = ["mcp>=2"]
+
 [project.scripts]
 forja = "forja.cli:main"
+forja-api = "forja.api:main"
+forja-mcp = "forja.mcp:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,18 @@
+# The served forms of the core: the HTTP API, and the MCP server when asked.
+#
+#   docker build -t forja .                              # the core, first
+#   docker build -t forja-api -f Dockerfile.api .
+#
+#   docker run --rm -p 8000:8000 forja-api                    # POST / -> smaller
+#   docker run -i  --rm forja-api forja-mcp                   # MCP over stdio
+#   docker run --rm -p 8000:8000 forja-api forja-mcp --http   # MCP over HTTP
+#
+# Layers on the core image: the same pinned encoders, the same forja. The MCP
+# SDK is the one Python dependency in the product, pinned like everything
+# else, and it rides only in this image — the core stays dependency-free.
+
+FROM forja
+RUN /opt/forja/bin/pip install --no-cache-dir mcp==2.0.0
+EXPOSE 8000
+ENTRYPOINT []
+CMD ["forja-api"]

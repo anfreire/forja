@@ -4,6 +4,10 @@ A thin skin over `forja.compress` and nothing more — no flags the core has no
 use for, because the core has exactly one decision and makes it itself. Input
 is a path or stdin, output is `-o` or stdout, and a one-line receipt goes to
 stderr where it cannot contaminate the bytes.
+
+The other skins (`forja.api`, `forja.mcp`) borrow the receipt and the binary
+check from here, so that what forja needs and how it answers are each written
+once.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .search import best
+from .search import Result, best
 
 #: Every binary the search may shell out to, checked up front and all at once.
 #: This has to be loud because the search itself never is: a failed encode is
@@ -23,6 +27,20 @@ from .search import best
 #: silent plausible output, which is the one failure this tool does not permit.
 BINARIES = ("magick", "cjpegli", "mozcjpeg", "mozjpegtran", "cwebp", "dwebp",
             "avifenc", "avifdec", "oxipng", "pngquant", "ssimulacra2")
+
+
+def missing() -> list[str]:
+    """Every name in BINARIES not on PATH, in declaration order."""
+    return [name for name in BINARIES if shutil.which(name) is None]
+
+
+def receipt(result: Result) -> str:
+    """One line saying what happened — for eyes, never for the bytes."""
+    if result.changed:
+        return (f"{result.original_size} -> {result.size} bytes "
+                f"({result.ratio:.1%}) · {result.codec} · "
+                f"quality {result.quality:.1f}")
+    return f"{result.size} bytes, unchanged ({result.note})"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,9 +55,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="where to write the result; stdout when omitted")
     args = parser.parse_args(argv)
 
-    missing = [name for name in BINARIES if shutil.which(name) is None]
-    if missing:
-        print(f"forja: missing encoder binaries: {', '.join(missing)}\n"
+    absent = missing()
+    if absent:
+        print(f"forja: missing encoder binaries: {', '.join(absent)}\n"
               "forja: install them, or run the docker image, which carries "
               "them all", file=sys.stderr)
         return 2
@@ -77,13 +95,7 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 1
 
-    if result.changed:
-        receipt = (f"{result.original_size} -> {result.size} bytes "
-                   f"({result.ratio:.1%}) · {result.codec} · "
-                   f"quality {result.quality:.1f}")
-    else:
-        receipt = f"{result.size} bytes, unchanged ({result.note})"
-    print(f"forja: {receipt}", file=sys.stderr)
+    print(f"forja: {receipt(result)}", file=sys.stderr)
     return 0
 
 
