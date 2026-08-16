@@ -1,0 +1,21 @@
+# One server: the page at /, and the API behind /api. The nginx image runs
+# envsubst over this at container start, so FORJA_API names where the API
+# lives; nothing else moves.
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+
+    location = /api {
+        # The API draws its line at 64 MiB; restated here or nginx would cut
+        # uploads at its own default of one.
+        client_max_body_size 64m;
+        # The API sends nothing until the search is done, so this covers the
+        # whole forge, not a lull: the corpus's slowest measured search took
+        # 3285s, and a throttled machine is entitled to be slower still.
+        # Two hours is the line past which something is genuinely wrong.
+        proxy_read_timeout 7200s;
+        # Buffering stays on, both ways: nginx holds the slow ends of the
+        # wire so an API thread never has to.
+        proxy_pass ${FORJA_API}/;
+    }
+}

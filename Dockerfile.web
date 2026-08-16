@@ -1,0 +1,15 @@
+# The web face of the core: a page that takes a dropped image and hands it
+# back smaller, with the receipt. It talks to the API container and holds no
+# forja of its own.
+#
+#   docker build -t forja-web -f Dockerfile.web .
+#   docker run --rm -p 8080:80 forja-web
+#
+# FORJA_API names where the API lives — the default expects it reachable as
+# `api`, which is what compose will call it. nginx is pinned like every other
+# binary in the product.
+
+FROM nginx:1.30.4-alpine
+ENV FORJA_API=http://api:8000
+COPY web/default.conf.template /etc/nginx/templates/
+COPY web/index.html /usr/share/nginx/html/

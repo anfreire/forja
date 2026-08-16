@@ -1,0 +1,793 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>forja</title>
+<meta name="description" content="Drop images; they come back smaller — same format, and the loss is not worth noticing.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230d0c0b'/%3E%3Crect x='37' y='37' width='15' height='15' fill='%23ff5417'/%3E%3C/svg%3E">
+<style>
+  /* Black and white; the ember appears only where it is earned — while
+     something is in the fire, and on the bytes that came back lighter. */
+  :root {
+    --iron:  #0d0c0b;
+    --line:  #262420;
+    --ash:   #8d897f;
+    --bone:  #eae7e0;
+    --ember: #ff5417;
+  }
+
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  html { color-scheme: dark; }
+  body {
+    min-height: 100svh;
+    background: var(--iron);
+    color: var(--bone);
+    font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas,
+                 "DejaVu Sans Mono", monospace;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+  }
+  ::selection { background: var(--ember); color: var(--iron); }
+  :focus-visible { outline: 1px solid var(--ember); outline-offset: 3px; }
+
+  /* Iron grain, and the hearth that warms the floor while forging. */
+  .grain {
+    position: fixed; inset: 0; z-index: 3; pointer-events: none; opacity: .05;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+  }
+  body::before {
+    content: ""; position: fixed; inset: auto 0 0 0; height: 38vh; z-index: 0;
+    background: radial-gradient(120% 100% at 50% 100%,
+                rgba(255, 84, 23, .16), transparent 70%);
+    opacity: 0; transition: opacity .8s ease; pointer-events: none;
+  }
+  body[data-hot]::before {
+    opacity: 1; animation: breathe 2.6s ease-in-out infinite alternate;
+  }
+  @keyframes breathe { from { opacity: .5; } to { opacity: 1; } }
+
+  /* The bench outline, when something is held over it. */
+  body[data-drag]::after {
+    content: ""; position: fixed; inset: 10px; z-index: 4;
+    border: 1px solid var(--ember); pointer-events: none;
+  }
+
+  header { position: fixed; top: 0; left: 0; z-index: 2; padding: 22px 28px; }
+  .mark { font-size: 14px; font-weight: 700; letter-spacing: .01em; }
+
+  main {
+    position: relative; z-index: 1;
+    min-height: 100svh; display: grid; place-items: center;
+    padding: 96px clamp(20px, 5vw, 56px) 64px;
+  }
+  section { width: 100%; max-width: 960px; text-align: center; }
+
+  h1 {
+    font-size: clamp(2.4rem, 7vw, 4.6rem);
+    font-weight: 600; letter-spacing: -.04em; line-height: 1.1;
+  }
+  .punch { color: var(--ember); }
+
+  /* Empty: the invitation. */
+  #empty .promise { margin-top: 18px; color: var(--ash); font-size: 14px; }
+  #empty .honest { margin-top: 8px; color: var(--ash); font-size: 12.5px; }
+  #empty .ways { margin-top: 40px; color: var(--ash); font-size: 12.5px; }
+  body[data-drag] .idle { display: none; }
+  #empty .drag { display: none; }
+  body[data-drag] #empty .drag { display: inline; }
+  .linky {
+    font: inherit; color: var(--bone); background: none; border: 0; padding: 0;
+    text-decoration: underline; text-underline-offset: 4px;
+    text-decoration-color: var(--line); cursor: pointer;
+  }
+  .linky:hover { text-decoration-color: var(--ember); }
+
+  /* The bench: what was brought, and where each piece stands. */
+  #bench { max-width: 800px; text-align: left; }
+  #tally {
+    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    color: var(--ash); font-size: 13px; padding: 0 2px 10px;
+  }
+  #tally .won { color: var(--ember); }
+  #rows { list-style: none; padding: 0; border-top: 1px solid var(--line); }
+  .row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline; gap: 6px 18px;
+    padding: 11px 2px; border-bottom: 1px solid var(--line); font-size: 13px;
+  }
+  .row .name {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .row .meta { color: var(--ash); font-size: 12px; }
+  .row .state { text-align: right; color: var(--ash); white-space: nowrap; }
+  .row .state .won { color: var(--ember); }
+  .row .state .out { color: var(--bone); }
+  .row[data-state="forging"] .state::before {
+    content: "●"; color: var(--ember); margin-right: 8px;
+    animation: breathe 1.6s ease-in-out infinite alternate;
+  }
+  .rowact {
+    font: inherit; font-size: 12px; background: none; color: var(--ash);
+    border: 1px solid var(--line); padding: 2px 9px; cursor: pointer;
+    margin-left: 10px;
+  }
+  .rowact:hover { color: var(--bone); border-color: var(--ash); }
+  a.rowact { text-decoration: none; }
+
+  .actions {
+    display: flex; gap: 12px; justify-content: center; flex-wrap: wrap;
+    margin-top: 26px;
+  }
+  .prime {
+    background: var(--bone); color: var(--iron); text-decoration: none;
+    border: 0; padding: 12px 22px; font-size: 13px; font-family: inherit;
+    cursor: pointer;
+  }
+  .prime:hover { background: #fff; }
+  .prime:active { translate: 0 1px; }
+  .ghost {
+    font: inherit; font-size: 13px; background: none; color: var(--ash);
+    border: 1px solid var(--line); padding: 12px 22px; cursor: pointer;
+  }
+  .ghost:hover { color: var(--bone); border-color: var(--ash); }
+  .foot { margin-top: 22px; color: var(--ash); font-size: 12px; text-align: center; }
+
+  /* One image, settled: the receipt writ large. */
+  #single { text-align: center; margin-bottom: 34px; }
+  #headline { font-size: clamp(3.2rem, 11vw, 6.4rem); font-weight: 700; }
+  #headline.won { color: var(--ember); }
+  #receipt { margin-top: 10px; color: var(--ash); font-size: 13.5px; overflow-wrap: anywhere; }
+
+  /* The proof, folded: source left of the seam, forja right. */
+  #fold { margin-top: 26px; text-align: center; }
+  #fold summary {
+    display: inline-block; color: var(--ash); font-size: 13px; cursor: pointer;
+    text-decoration: underline; text-underline-offset: 4px;
+    text-decoration-color: var(--line);
+  }
+  #fold summary:hover { text-decoration-color: var(--ember); }
+  #compare {
+    position: relative; margin: 18px auto 0;
+    aspect-ratio: var(--ar, 3 / 2);
+    width: min(100%, calc(56vh * var(--ar, 1.5)));
+    border: 1px solid var(--line);
+    background: repeating-conic-gradient(#141312 0 25%, #1a1917 0 50%)
+                0 0 / 20px 20px;
+  }
+  #compare img {
+    position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+  }
+  #after { clip-path: inset(0 0 0 var(--cut, 50%)); }
+  .seam {
+    position: absolute; top: 0; bottom: 0; left: var(--cut, 50%); width: 1px;
+    background: var(--bone); translate: -.5px 0;
+    box-shadow: 1px 0 0 rgba(13, 12, 11, .55), -1px 0 0 rgba(13, 12, 11, .55);
+  }
+  .grip {
+    position: absolute; top: 50%; left: var(--cut, 50%);
+    translate: -50% -50%; padding: 3px 8px; border: 1px solid var(--line);
+    border-radius: 999px; background: rgba(13, 12, 11, .85);
+    color: var(--ash); font-size: 11px; letter-spacing: .1em;
+  }
+  .tag {
+    position: absolute; top: 10px; padding: 2px 8px;
+    border: 1px solid var(--line); background: rgba(13, 12, 11, .72);
+    color: var(--bone); font-size: 10.5px; letter-spacing: .14em;
+  }
+  .tag.src { left: 10px; }
+  .tag.out { right: 10px; }
+  #cut {
+    position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+    opacity: 0; cursor: ew-resize; touch-action: pan-y;
+  }
+  #compare:has(#cut:focus-visible) { outline: 1px solid var(--ember); outline-offset: 3px; }
+
+  .sr {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
+
+  noscript { display: grid; place-items: center; min-height: 100svh; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body data-state="empty">
+<div class="grain" aria-hidden="true"></div>
+<header><span class="mark">forja</span></header>
+<div id="announce" class="sr" aria-live="polite"></div>
+
+<main>
+  <section id="empty">
+    <h1><span class="idle">drop images<span class="punch">.</span></span><span
+        class="drag">let go<span class="punch">.</span></span></h1>
+    <p class="promise">they come back smaller — same format, and the loss is
+       not worth noticing.</p>
+    <p class="honest">a real photo takes minutes; the bench shows a typical
+       time for each.</p>
+    <p class="ways">png · jpeg · webp · avif &nbsp;—&nbsp;
+       <button id="pick" class="linky">choose files</button>, drop them
+       anywhere, or paste</p>
+  </section>
+
+  <section id="bench" hidden>
+    <div id="single" hidden>
+      <h1 id="headline"></h1>
+      <p id="receipt"></p>
+    </div>
+    <div id="queue">
+      <p id="tally"></p>
+      <ol id="rows"></ol>
+    </div>
+    <p class="actions" id="acts"></p>
+    <div id="fold" hidden>
+      <details id="folddetails">
+        <summary>compare source and result</summary>
+        <figure id="compare">
+          <img id="before" alt="the source image">
+          <img id="after" alt="what forja made of it">
+          <div class="seam" aria-hidden="true"></div>
+          <div class="grip" aria-hidden="true">‹ ›</div>
+          <figcaption class="tag src">source</figcaption>
+          <figcaption class="tag out">forja</figcaption>
+          <input id="cut" type="range" min="0" max="100" step="0.2" value="50"
+                 aria-label="slide to compare source and forja">
+        </figure>
+      </details>
+    </div>
+    <p class="foot" id="foot"></p>
+  </section>
+</main>
+
+<input type="file" id="file" multiple hidden
+       accept="image/png,image/jpeg,image/webp,image/avif">
+<noscript>forja needs JavaScript to lift your images onto the anvil.</noscript>
+
+<script>
+  "use strict";
+  const $ = s => document.querySelector(s);
+  const fmtN = n => n.toLocaleString("en-US");
+  const human = n => n < 1024 ? `${n} B`
+    : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB`
+    : `${(n / 1048576).toFixed(1)} MiB`;
+
+  /* What the server said about itself, until it says otherwise. */
+  const CAP = { jobs: 2, byte_line: 64 * 2 ** 20, pixel_line: 64e6 };
+  let capKnown = false;
+  const askCap = () => fetch("/api", { cache: "no-store" })
+    .then(r => r.ok ? r.json() : null)
+    .then(c => { if (c && c.jobs >= 1) { Object.assign(CAP, c); capKnown = true; } })
+    .catch(() => {});
+  askCap();
+
+  /* Typical seconds per megapixel, p25-p75 (sorted, v[int(q*n)]) per
+     format, measured on the 149-image archive corpus: decoded dims from
+     magick identify / avifdec -i in the core image over corpus/images —
+     the same geometry createImageBitmap reports here — joined with the
+     secs of corpus/results/forja.jsonl. Rates are that machine's; each
+     finished forge on THIS one recalibrates the band, in memory only. */
+  const RATE = { jpeg: [19.7, 36.2], png: [14.9, 114.9],
+                 webp: [135.9, 384.7], avif: [95.2, 415.0] };
+  const tune = {};  // per-format multiplier learned from completed rows
+  const calibrate = (fmt, secs, mp) => {
+    if (!mp || !RATE[fmt]) return;
+    const mid = (RATE[fmt][0] + RATE[fmt][1]) / 2;
+    const k = Math.min(5, Math.max(.2, (secs / mp) / mid));
+    tune[fmt] = tune[fmt] ? (tune[fmt] + k) / 2 : k;
+  };
+  const band = it => {
+    if (!it.mp || !RATE[it.fmt]) return null;
+    const k = tune[it.fmt] || 1;
+    return [2 + it.mp * RATE[it.fmt][0] * k, 4 + it.mp * RATE[it.fmt][1] * k];
+  };
+  const spell = s => s < 90 ? `${Math.max(1, Math.round(s))}s`
+    : `${Math.max(2, Math.round(s / 60))} min`;
+  const typical = it => {
+    const b = band(it);
+    return b ? `typical ${spell(b[0])}–${spell(b[1])}` : "size unknown";
+  };
+  const clock = ms => {
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  };
+
+  const FMT = { "image/png": "png", "image/jpeg": "jpeg",
+                "image/webp": "webp", "image/avif": "avif" };
+  const EXT = { png: "png", jpg: "jpeg", jpeg: "jpeg",
+                webp: "webp", avif: "avif" };
+  const format = f => FMT[f.type]
+    || EXT[(f.name.split(".").pop() || "").toLowerCase()] || null;
+
+  /* Same format out is the contract; the first bytes are the cheap check. */
+  const sniff = async blob => {
+    const b = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    const at = (i, s) => [...s].every((c, k) => b[i + k] === c.charCodeAt(0));
+    if (b[0] === 0x89 && at(1, "PNG")) return "png";
+    if (b[0] === 0xFF && b[1] === 0xD8) return "jpeg";
+    if (at(0, "RIFF") && at(8, "WEBP")) return "webp";
+    if (at(4, "ftyp")) return "avif";
+    return null;
+  };
+
+  /* The bench. Each piece owns its state; nothing here is global to a run. */
+  let seq = 0, items = [], paused = false, ticker = 0;
+
+  const active = () => items.filter(i => i.state === "forging").length;
+  const waiting = () => items.some(i => ["queued", "held"].includes(i.state));
+  const busy = () => waiting() || active() > 0;
+  const settled = () => items.filter(i => ["done", "unchanged"].includes(i.state));
+
+  const say = t => { $("#announce").textContent = t; };
+
+  function intake(files) {
+    const batch = [];
+    for (const f of files || []) {
+      const it = { id: ++seq, file: f, fmt: format(f), state: "queued",
+                   reason: "", retriable: true, mp: null, t0: 0, ms: 0,
+                   out: null, outUrl: null, codec: "", quality: "", note: "" };
+      if (!it.fmt) {
+        it.state = "failed"; it.retriable = false;
+        it.reason = "not a format forja speaks";
+      } else if (f.size > CAP.byte_line) {
+        it.state = "failed"; it.retriable = false;
+        it.reason = `over the ${CAP.byte_line >> 20} MiB line`;
+      }
+      batch.push(it);
+    }
+    if (!batch.length) return;
+    // Small files first, within what arrived together: quick results are
+    // not held hostage by a monster that landed in the same drop. Later
+    // drops queue behind earlier ones; nothing preempts the fire.
+    batch.sort((a, b) => a.file.size - b.file.size);
+    items.push(...batch);
+    if (!capKnown) askCap().finally(pump);
+    measure();
+    render();
+    pump();
+  }
+
+  /* One decode at a time: reading dimensions must not itself become the
+     resource problem it exists to warn about. */
+  let measuring = Promise.resolve();
+  function measure() {
+    for (const it of items) {
+      if (it.mp !== null || !["queued", "held"].includes(it.state) || !it.fmt)
+        continue;
+      it.mp = 0;  // claimed; 0 renders as "size unknown"
+      measuring = measuring.then(async () => {
+        try {
+          const bmp = await createImageBitmap(it.file);
+          it.mp = bmp.width * bmp.height / 1e6;
+          bmp.close();
+          if (it.mp * 1e6 > CAP.pixel_line && ["queued", "held"].includes(it.state)) {
+            it.state = "failed"; it.retriable = false;
+            it.reason = `over the ${Math.round(CAP.pixel_line / 1e6)}-megapixel line`;
+          }
+        } catch { it.mp = 0; }
+        render();
+      });
+    }
+  }
+
+  function pump() {
+    if (paused) return render();
+    for (const it of items) {
+      if (active() >= CAP.jobs) break;
+      if (it.state === "queued") forge(it);
+    }
+    render();
+  }
+
+  async function forge(it) {
+    it.state = "forging";
+    it.late = false;
+    it.t0 = performance.now();
+    say(`${it.file.name || "image"} is in the fire`);
+    try {
+      const res = await fetch("/api", { method: "POST", body: it.file });
+      if (res.status === 503) {
+        it.state = "held";
+        const wait = 1000 * (parseInt(res.headers.get("Retry-After"), 10) || 30);
+        setTimeout(() => {
+          if (it.state === "held") { it.state = "queued"; pump(); }
+        }, Math.min(wait, 60000));
+        return;
+      }
+      if (!res.ok) {
+        let text = (await res.text().catch(() => "")).trim();
+        if (text.startsWith("<")) text = "";  // a proxy's HTML page, not a reason
+        return fail(it, text.replace(/^forja:\s*/, "")
+          || `the forge answered ${res.status} ${res.statusText.toLowerCase()}`.trim());
+      }
+      const out = await res.blob();
+      it.ms = performance.now() - it.t0;  // the forge's time, not the browser's
+      const codec = res.headers.get("Forja-Codec");
+      if (!codec) return fail(it, "the answer carried no receipt — refused");
+      if (!out.size) return fail(it, "the answer was empty — refused");
+      if (out.size > it.file.size)
+        return fail(it, "the answer was larger than the input — refused");
+      if (codec !== "unchanged" && await sniff(out) !== it.fmt)
+        return fail(it, "the answer changed format — refused");
+      it.out = out;
+      it.codec = codec;
+      if (codec === "unchanged") {
+        it.state = "unchanged";
+        it.note = res.headers.get("Forja-Note") || "";
+        say(`${it.file.name || "image"} was already its smallest`);
+      } else {
+        it.state = "done";
+        it.quality = res.headers.get("Forja-Quality") || "";
+        calibrate(it.fmt, it.ms / 1000, it.mp);
+        const pct = (1 - out.size / it.file.size) * 100;
+        say(`${it.file.name || "image"} forged, ${pct.toFixed(1)}% smaller`);
+      }
+    } catch {
+      fail(it, "the forge is not reachable — is the api container up?");
+    } finally {
+      pump();
+    }
+  }
+
+  function fail(it, reason) {
+    it.state = "failed";
+    it.reason = reason;
+    say(`${it.file.name || "image"} failed: ${reason}`);
+  }
+
+  /* --- the store-only zip: images are already compressed; wrapping them
+     is bookkeeping, not compression, so STORE is the honest method. --- */
+  const CRC = (() => {
+    const t = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c;
+    }
+    return bytes => {
+      let c = -1;
+      for (let i = 0; i < bytes.length; i++)
+        c = t[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ -1) >>> 0;
+    };
+  })();
+
+  function zipNames(rows) {
+    const used = new Set(), out = [];
+    for (const it of rows) {
+      let name = (it.file.name || `image.${it.fmt}`).replace(/[\\/]/g, "_");
+      if (used.has(name)) {
+        const dot = name.lastIndexOf(".");
+        const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+        let n = 2;
+        while (used.has(`${stem} (${n})${ext}`)) n++;
+        name = `${stem} (${n})${ext}`;
+      }
+      used.add(name);
+      out.push(name);
+    }
+    return out;
+  }
+
+  async function zip(rows) {
+    const enc = new TextEncoder();
+    const names = zipNames(rows);
+    const parts = [], central = [];
+    let offset = 0;
+    const now = new Date();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    for (let i = 0; i < rows.length; i++) {
+      const data = new Uint8Array(await rows[i].out.arrayBuffer());
+      const name = enc.encode(names[i]);
+      const crc = CRC(data);
+      const head = new DataView(new ArrayBuffer(30));
+      head.setUint32(0, 0x04034b50, true);
+      head.setUint16(4, 20, true);           // version needed
+      head.setUint16(6, 0x0800, true);       // UTF-8 names
+      head.setUint16(8, 0, true);            // STORE
+      head.setUint16(10, dosTime, true);
+      head.setUint16(12, dosDate, true);
+      head.setUint32(14, crc, true);
+      head.setUint32(18, data.length, true);
+      head.setUint32(22, data.length, true);
+      head.setUint16(26, name.length, true);
+      head.setUint16(28, 0, true);
+      const cent = new DataView(new ArrayBuffer(46));
+      cent.setUint32(0, 0x02014b50, true);
+      cent.setUint16(4, 20, true);
+      cent.setUint16(6, 20, true);
+      cent.setUint16(8, 0x0800, true);
+      cent.setUint16(10, 0, true);
+      cent.setUint16(12, dosTime, true);
+      cent.setUint16(14, dosDate, true);
+      cent.setUint32(16, crc, true);
+      cent.setUint32(20, data.length, true);
+      cent.setUint32(24, data.length, true);
+      cent.setUint16(28, name.length, true);
+      cent.setUint32(42, offset, true);
+      parts.push(head.buffer, name, data);
+      central.push(cent.buffer, name);
+      offset += 30 + name.length + data.length;
+      await new Promise(r => setTimeout(r));  // stay off the main thread's toes
+    }
+    const centralSize = central.reduce((s, p) => s + (p.byteLength ?? p.length), 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, rows.length, true);
+    end.setUint16(10, rows.length, true);
+    end.setUint32(12, centralSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, end.buffer], { type: "application/zip" });
+  }
+
+  const zipFits = rows => rows.length <= 65535
+    && rows.reduce((s, it) => s + it.out.size, 0) < 3.8 * 2 ** 30;
+
+  async function downloadAll() {
+    const rows = settled();
+    if (!rows.length) return;
+    const blob = await zip(rows);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "forja.zip";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+
+  /* --- rendering: the DOM is rebuilt on transitions; the half-second
+     tick touches only the clocks, and never the live region. --- */
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+
+  function rowState(it) {
+    const s = el("span");
+    if (it.state === "queued")
+      s.append(paused ? "held back" : "waiting", ` · ${typical(it)}`);
+    else if (it.state === "held")
+      s.append("no free slot — knocking again");
+    else if (it.state === "forging") {
+      const c = el("span", "", clock(performance.now() - it.t0));
+      c.dataset.t0 = it.t0;
+      s.append(c, it.late ? " · longer than typical" : ` · ${typical(it)}`);
+    } else if (it.state === "done") {
+      const pct = (1 - it.out.size / it.file.size) * 100;
+      s.append(el("span", "won", `−${pct.toFixed(1)}%`),
+               " · ", el("span", "out", human(it.out.size)));
+    } else if (it.state === "unchanged") {
+      s.append("unchanged — already its smallest");
+      if (it.note) s.title = it.note;
+    } else if (it.state === "failed")
+      s.append(`failed — ${it.reason}`);
+    return s;
+  }
+
+  function rowActs(it) {
+    const acts = [];
+    const mk = (label, fn) => {
+      const b = el("button", "rowact", label);
+      b.addEventListener("click", fn);
+      return b;
+    };
+    if (["done", "unchanged"].includes(it.state)) {
+      const a = el("a", "rowact", "download");
+      if (!it.outUrl) it.outUrl = URL.createObjectURL(it.out);
+      a.href = it.outUrl;
+      a.download = it.file.name || `image.${it.fmt}`;
+      acts.push(a);
+    }
+    if (it.state === "failed" && it.retriable)
+      acts.push(mk("retry", () => { it.state = "queued"; measure(); pump(); }));
+    if (["queued", "failed"].includes(it.state))
+      acts.push(mk("✕", () => {
+        items = items.filter(x => x !== it);
+        if (it.outUrl) URL.revokeObjectURL(it.outUrl);
+        render();
+      }));
+    return acts;
+  }
+
+  function render() {
+    const some = items.length > 0;
+    document.body.dataset.state = some ? "bench" : "empty";
+    document.body.toggleAttribute("data-hot", active() > 0);
+    $("#empty").hidden = some;
+    $("#bench").hidden = !some;
+    if (!some) { $("#fold").hidden = true; return; }
+
+    const one = items.length === 1 && ["done", "unchanged"].includes(items[0].state);
+    $("#single").hidden = !one;
+    $("#queue").hidden = one;
+    $("#fold").hidden = !(one && items[0].state === "done");
+    if ($("#fold").hidden && foldUrls.length) closeFold();
+    if (one) renderSingle(items[0]);
+    else {
+      const rows = $("#rows");
+      rows.textContent = "";
+      for (const it of items) {
+        const li = el("li", "row");
+        li.dataset.state = it.state;
+        const left = el("span", "name", it.file.name || "pasted image");
+        left.append(el("span", "meta", `  ${human(it.file.size)}`));
+        const right = el("span", "state");
+        right.append(rowState(it), ...rowActs(it));
+        li.append(left, right);
+        rows.append(li);
+      }
+      renderTally();
+    }
+    renderActs(one);
+    renderFoot();
+  }
+
+  function renderTally() {
+    const done = settled(), t = $("#tally");
+    t.textContent = "";
+    t.append(`${done.length} of ${items.length} settled`);
+    if (items.some(i => ["queued", "held"].includes(i.state)))
+      t.append(" · small files first");
+    if (done.length) {
+      const inB = done.reduce((s, i) => s + i.file.size, 0);
+      const outB = done.reduce((s, i) => s + i.out.size, 0);
+      const right = el("span");
+      right.append(`${human(inB)} → ${human(outB)}`);
+      if (outB < inB)
+        right.append(" · ", el("span", "won",
+          `−${((1 - outB / inB) * 100).toFixed(1)}%`));
+      t.append(right);
+    }
+  }
+
+  function renderSingle(it) {
+    const h = $("#headline");
+    if (it.state === "done") {
+      const pct = (1 - it.out.size / it.file.size) * 100;
+      h.textContent = `−${pct.toFixed(pct < 0.05 ? 3 : 1)}%`;
+      h.className = "won";
+      $("#receipt").textContent =
+        `${fmtN(it.file.size)} → ${fmtN(it.out.size)} bytes `
+        + `(${(it.out.size / it.file.size * 100).toFixed(1)}%) · ${it.codec}`
+        + (it.quality ? ` · quality ${it.quality}` : "");
+    } else {
+      h.textContent = "unchanged.";
+      h.className = "";
+      $("#receipt").textContent =
+        `${fmtN(it.out.size)} bytes, unchanged${it.note ? ` (${it.note})` : ""}`;
+    }
+  }
+
+  function renderActs(one) {
+    const acts = $("#acts");
+    acts.textContent = "";
+    const mk = (label, cls, fn) => {
+      const b = el("button", cls, label);
+      b.addEventListener("click", fn);
+      acts.append(b);
+      return b;
+    };
+    const done = settled();
+    if (one) {
+      const it = items[0];
+      if (!it.outUrl) it.outUrl = URL.createObjectURL(it.out);
+      const a = el("a", "prime", `download · ${human(it.out.size)}`);
+      a.href = it.outUrl;
+      a.download = it.file.name || `image.${it.fmt}`;
+      acts.append(a);
+    } else if (done.length >= 2) {
+      const all = done.length === items.length;
+      const b = mk(all ? `download all ${done.length}`
+                       : `download ${done.length} ready`, "prime", downloadAll);
+      if (!zipFits(done)) {
+        b.disabled = true;
+        b.title = "too big for one zip — use the row downloads";
+      }
+    }
+    mk("add images", "ghost", () => $("#file").click());
+    if (waiting())
+      mk(paused ? "release the queue" : "hold the queue", "ghost", () => {
+        paused = !paused;
+        say(paused ? "queue held after the current work" : "queue released");
+        pump();
+      });
+    if (!busy() && items.length)
+      mk("new batch", "ghost", () => {
+        for (const it of items) if (it.outUrl) URL.revokeObjectURL(it.outUrl);
+        items = [];
+        closeFold();
+        render();
+      });
+  }
+
+  function renderFoot() {
+    $("#foot").textContent = busy()
+      ? "keep this tab open while it forges. quality is SSIMULACRA 2 — forja's floor is 75."
+      : "quality is SSIMULACRA 2 — forja's floor is 75.";
+  }
+
+  /* The clocks tick alone; rebuilding rows twice a second would fight
+     the row buttons and flood any screen reader. */
+  ticker = setInterval(() => {
+    for (const s of document.querySelectorAll("[data-t0]"))
+      s.textContent = clock(performance.now() - Number(s.dataset.t0));
+    let turned = false;
+    for (const it of items)
+      if (it.state === "forging" && !it.late) {
+        const b = band(it);
+        if (b && (performance.now() - it.t0) / 1000 > b[1])
+          it.late = turned = true;
+      }
+    if (turned) render();
+  }, 500);
+
+  /* The folded proof: decoded only when someone asks for it. */
+  let foldUrls = [];
+  const closeFold = () => {
+    foldUrls.forEach(URL.revokeObjectURL);
+    foldUrls = [];
+    $("#folddetails").open = false;
+  };
+  $("#folddetails").addEventListener("toggle", async e => {
+    if (!e.target.open || foldUrls.length) return;
+    const it = items[0];
+    if (!it || it.state !== "done") return;
+    const src = URL.createObjectURL(it.file);
+    const out = URL.createObjectURL(it.out);
+    foldUrls = [src, out];
+    const fig = $("#compare");
+    fig.style.setProperty("--cut", "50%");
+    $("#cut").value = 50;
+    try {
+      $("#before").src = src;
+      $("#after").src = out;
+      await $("#before").decode();
+      await $("#after").decode();
+      const b = $("#before");
+      fig.style.setProperty("--ar", b.naturalWidth / b.naturalHeight);
+    } catch { /* the browser cannot show it; the receipt stands */ }
+  });
+  $("#cut").addEventListener("input", e =>
+    $("#compare").style.setProperty("--cut", `${e.target.value}%`));
+
+  /* Intake: every road in appends; nothing replaces, nothing aborts. */
+  $("#pick").addEventListener("click", () => $("#file").click());
+  $("#file").addEventListener("change", e => {
+    intake(e.target.files);
+    e.target.value = "";
+  });
+  const holdsFiles = e => e.dataTransfer?.types?.includes("Files");
+  let depth = 0;
+  addEventListener("dragenter", e => {
+    if (!holdsFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    document.body.dataset.drag = "1";
+  });
+  addEventListener("dragover", e => { if (holdsFiles(e)) e.preventDefault(); });
+  addEventListener("dragleave", () => {
+    if (--depth <= 0) { depth = 0; delete document.body.dataset.drag; }
+  });
+  addEventListener("drop", e => {
+    e.preventDefault();
+    depth = 0;
+    delete document.body.dataset.drag;
+    intake(e.dataTransfer.files);
+  });
+  addEventListener("paste", e => {
+    if (e.clipboardData?.files.length) {
+      e.preventDefault();
+      intake(e.clipboardData.files);
+    }
+  });
+  addEventListener("beforeunload", e => {
+    if (busy()) { e.preventDefault(); e.returnValue = ""; }
+  });
+</script>
+</body>
+</html>
