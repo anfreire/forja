@@ -1,0 +1,65 @@
+# The front door: every way to run forja, each opt-in — nothing starts unasked.
+#
+#   docker compose --profile web up     # the page        http://localhost:8080
+#   docker compose --profile api up     # the HTTP API    POST http://localhost:8000/
+#   docker compose --profile mcp up     # MCP over HTTP   http://localhost:8001/mcp
+#   docker compose run --rm -T core < photo.jpg > smaller.jpg        # the CLI
+#
+# Profiles combine (--profile web --profile mcp), and web brings the api it
+# talks to. The core is not a daemon: it is the base image every served form
+# layers on and the one-shot `run` target — it builds, and nothing of it runs.
+#
+# The knobs are operational, never about quality; docs/config.md carries the
+# measured reasoning. Per served container:
+#   FORJA_JOBS=2          searches at once — the RAM lever (~180 bytes/pixel each)
+#   FORJA_CPUS=0          CPU cap; 0 means uncapped
+#   FORJA_BIND=127.0.0.1  publish address; 0.0.0.0 offers the LAN an
+#                         unauthenticated door — choose that deliberately
+#   FORJA_WORK=.          what the MCP door may reach, mounted at /work
+
+services:
+  core:
+    image: forja
+    build: .
+    scale: 0
+
+  api:
+    image: forja-api
+    profiles: [api, web]
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      additional_contexts:
+        forja: service:core
+    environment:
+      FORJA_JOBS: ${FORJA_JOBS:-2}
+    cpus: ${FORJA_CPUS:-0}
+    ports:
+      - "${FORJA_BIND:-127.0.0.1}:8000:8000"
+
+  mcp:
+    image: forja-api
+    profiles: [mcp]
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      additional_contexts:
+        forja: service:core
+    command: forja-mcp --http
+    environment:
+      FORJA_JOBS: ${FORJA_JOBS:-2}
+    cpus: ${FORJA_CPUS:-0}
+    ports:
+      - "${FORJA_BIND:-127.0.0.1}:8001:8000"
+    volumes:
+      - ${FORJA_WORK:-.}:/work
+
+  web:
+    image: forja-web
+    profiles: [web]
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    depends_on: [api]
+    ports:
+      - "${FORJA_BIND:-127.0.0.1}:8080:80"

@@ -1,5 +1,6 @@
 # Session debris. Nothing scarred enters this repo.
 .work/
+.env
 *.log
 .claude/settings.local.json
 .playwright-mcp/
