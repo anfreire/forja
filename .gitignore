@@ -1,0 +1,18 @@
+# Session debris. Nothing scarred enters this repo.
+.work/
+*.log
+.claude/settings.local.json
+.playwright-mcp/
+.opencode/
+
+# Environment and build debris.
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
+
+# AGENTS.md and CLAUDE.md are ignored machine-wide by a global excludes file;
+# in this repo they are the entry point. Keep them in.
+!AGENTS.md
+!CLAUDE.md

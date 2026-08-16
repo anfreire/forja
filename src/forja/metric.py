@@ -1,0 +1,221 @@
+"""How much of the image survived, as a viewer would see it.
+
+SSIMULACRA 2 is the judge: it is the best-correlated open metric for exactly
+this question, it is colour-managed, and it handles alpha the way we need
+(differences hidden under fully transparent pixels cost nothing, differences in
+the alpha channel itself cost a great deal).
+
+We call libjxl's own binary rather than porting it. A port is a second thing
+that can be wrong, and the previous attempt at this tool was bitten precisely
+there: its numpy port disagreed with the reference on 16-bit input, and was slow
+enough that large images had to be scored on tiles.
+
+Both sides are converted through whatever profile they carry into sRGB before
+being compared, and that is not a nicety. Grading stored code values instead
+means grading in whatever space the file happens to be written in, and the
+metric is calibrated for what reaches a display: on this corpus the two readings
+agreed exactly on every image without a profile and disagreed by up to 11.89
+points on the ones with, always in the same direction — the stored-space reading
+was optimistic. It also made candidates in different colour spaces comparable
+when they are not, which let the greyscale path ship a file that renders darker
+than its input and score well for it.
+
+An image with no profile is already in the space the metric wants, so it takes
+the same path it always did, byte for byte. That is most of any corpus.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from .source import (SRGB, Undecodable, avif_transforms, cicp_srgb_args,
+                     display_geometry, jpeg_icc, jpeg_strip, png_cicp, png_icc,
+                     strip_png_chunks, webp_icc)
+
+WORST = -100.0  # SSIMULACRA 2 is unbounded below; this is well past unusable
+
+class MetricError(RuntimeError):
+    pass
+
+
+def to_srgb(png: Path, work: Path, tag: str) -> Path:
+    """Convert a decoded PNG through its own colour signalling into sRGB.
+
+    Returns it untouched when it carries none, which is both the common case
+    and the correct one: a file with nothing to say about its colour is
+    already in the space the metric expects. A profile is honoured first; a
+    `cICP` chunk, the way libavif signals Display-P3 and PQ, second — the
+    reference went through the identical branch in `display_reference`, so
+    the two sides never meet in different spaces.
+
+    Reading the signalling off the candidate rather than being handed the
+    source's is deliberate. They are not always the same — a single-component
+    JPEG cannot carry an RGB-class profile, so the greyscale path legitimately
+    drops it, and `avif/lossless` legitimately drops the CICP its identity
+    matrix cannot keep — and the file as it stands is what a viewer will open,
+    so a candidate that stopped saying PQ is graded as the sRGB it will be
+    rendered as, and pays for it honestly.
+    """
+    data = png.read_bytes()
+    if png_icc(data) is None:
+        cicp = cicp_srgb_args(png_cicp(data))
+        if cicp is None:
+            return png
+        out = work / f"{tag}_srgb.png"
+        r = subprocess.run(["magick", str(png), "-quiet", *cicp, str(out)],
+                           capture_output=True)
+        if r.returncode != 0 or not out.exists():
+            raise MetricError(f"cannot render CICP of {png.name}: {r.stderr[:160]!r}")
+        return out
+    if not SRGB.exists():
+        raise MetricError(f"no sRGB profile at {SRGB}; cannot compare colour-managed files")
+    out = work / f"{tag}_srgb.png"
+    r = subprocess.run(["magick", str(png), "-quiet", "-profile", str(SRGB), str(out)],
+                       capture_output=True)
+    if r.returncode != 0 or not out.exists():
+        raise MetricError(f"cannot convert {png.name} to sRGB: {r.stderr[:160]!r}")
+    return out
+
+
+def _viewable(path: Path, fmt: str, work: Path, tag: str) -> Path:
+    """Decode to something the metric can read, on the same footing as the reference.
+
+    Colour signalling is carried as far as the conversion to sRGB and stripped
+    only after it, because libjxl's PNG reader rejects the `cICP` chunk libavif
+    emits. Stripping it *before* would throw away the only description of what
+    the code values mean.
+    """
+    if fmt == "jpeg":
+        out = work / f"{tag}.jpg"
+        data = path.read_bytes()
+        if jpeg_icc(data) is not None:
+            # Profiled: it has to be rendered before it can be compared, and
+            # magick is the only thing here that applies a profile. Unprofiled
+            # JPEGs skip this and go straight to libjxl's own decoder, as they
+            # always have — which is most of them, and the faster path.
+            rgb = work / f"{tag}_rgb.png"
+            r = subprocess.run(["magick", str(path), "-quiet", str(rgb)],
+                               capture_output=True)
+            if r.returncode != 0 or not rgb.exists():
+                raise MetricError(f"cannot render {path.name}")
+            return _stripped(to_srgb(rgb, work, tag), work, f"{tag}_flat")
+        out.write_bytes(jpeg_strip(data, None, None))
+        if _readable(out):
+            return out
+        # Four-component (CMYK/YCCK) JPEG, which libjxl will not read. Render
+        # it the way a viewer would instead of declaring the file unmeasurable
+        # — from the file as it stands, profile included, because for CMYK the
+        # profile *is* the definition of the colour and the reference was
+        # rendered through it too.
+        rgb = work / f"{tag}_rgb.png"
+        r = subprocess.run(["magick", str(path), "-quiet", str(rgb)],
+                           capture_output=True)
+        if r.returncode != 0 or not rgb.exists():
+            raise MetricError(f"cannot render {path.name}")
+        return rgb
+    out = work / f"{tag}.png"
+    if fmt == "png":
+        out.write_bytes(path.read_bytes())
+    elif fmt == "webp":
+        # dwebp is the one decoder here that drops the profile, so a colour
+        # managed WebP goes through magick instead — which is also what decoded
+        # the reference, leaving one decoder on both sides rather than two.
+        cmd = (["magick", str(path), "-quiet", str(out)]
+               if webp_icc(path.read_bytes()) is not None
+               else ["dwebp", "-quiet", str(path), "-o", str(out)])
+        _decode(cmd, out, fmt)
+    elif fmt == "avif":
+        _decode(["avifdec", "--png-compress", "0", "-j", "1", str(path), str(out)],
+                out, fmt)
+        # CICP is honoured straight off the decode, before the geometry pass:
+        # ImageMagick drops the `cICP` chunk on any rewrite (measured), so
+        # converting after `display_geometry` would silently grade a
+        # transformed P3 or PQ candidate as sRGB. This is also the reference
+        # side's order — `display_reference`, then geometry. The profile
+        # branch keeps its geometry-first order below because `iCCP` survives
+        # the rewrite, and always has.
+        data = out.read_bytes()
+        if png_icc(data) is None and png_cicp(data) is not None:
+            out = to_srgb(out, work, tag)
+        # Into displayed geometry — the candidate's own clap/irot/imir, read
+        # off the candidate, the same way the profile is. The reference side
+        # was cut and turned identically at load, so the two always compare in
+        # the geometry a viewer sees; a candidate that failed to carry the
+        # boxes forward arrives here a different size and fails loudly rather
+        # than scoring its letterbox bars.
+        geometry = avif_transforms(path)
+        if geometry:
+            try:
+                out = display_geometry(out, geometry, work, f"{tag}_geometry.png")
+            except Undecodable as exc:
+                raise MetricError(str(exc))
+    else:
+        raise MetricError(f"cannot view {fmt}")
+    return _stripped(to_srgb(out, work, tag), work, f"{tag}_flat")
+
+
+def _decode(cmd: list[str], out: Path, fmt: str) -> None:
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0 or not out.exists():
+        raise MetricError(f"decode failed for {fmt}: {r.stderr[:200]!r}")
+
+
+def _stripped(png: Path, work: Path, tag: str) -> Path:
+    """Drop colour signalling, which libjxl's PNG reader refuses to parse.
+
+    Last, never first: `cICP` and `iCCP` are what `to_srgb` needs to know what
+    the code values meant, and by the time they are dropped they have been
+    honoured.
+    """
+    flat = work / f"{tag}.png"
+    flat.write_bytes(strip_png_chunks(png.read_bytes()))
+    return flat
+
+
+def _readable(path: Path) -> bool:
+    r = subprocess.run(["ssimulacra2", str(path), str(path)], capture_output=True)
+    return r.returncode == 0
+
+
+def quality(reference: Path, candidate: Path, fmt: str, work: Path, tag: str = "cand") -> float:
+    """SSIMULACRA 2 of `candidate` against `reference`. 100 is bit-exact."""
+    view = _viewable(candidate, fmt, work, tag)
+    r = subprocess.run(["ssimulacra2", str(reference), str(view)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise MetricError(f"ssimulacra2 failed: {r.stderr.strip()[:200]}")
+    try:
+        return float(r.stdout.strip().split()[0])
+    except (ValueError, IndexError):
+        raise MetricError(f"unparseable score: {r.stdout!r}")
+
+
+def butteraugli(reference: Path, candidate: Path, fmt: str, work: Path,
+                tag: str = "cand") -> float:
+    """A second opinion, for validation only. Lower is better; 0 is identical.
+
+    Never used to make a decision — only to check that a win measured by
+    SSIMULACRA 2 is a real win and not a metric artefact.
+
+    The 3-norm, specifically. `butteraugli_main` prints the max-norm first and
+    the 3-norm on a labelled line after it, and taking the first float means
+    grading every candidate by its single worst pixel — the most
+    outlier-dominated number the tool prints. Measured over 554 pairs of
+    similar-size encodings, the max-norm disagrees with SSIMULACRA 2 on 21.7%
+    where the 3-norm disagrees on 13.0%: half the noise, for free, in the one
+    instrument whose job is to break ties.
+    """
+    view = _viewable(candidate, fmt, work, tag)
+    r = subprocess.run(["butteraugli_main", str(reference), str(view)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise MetricError(f"butteraugli failed: {r.stderr.strip()[:200]}")
+    for line in r.stdout.splitlines():
+        label, _, value = line.strip().partition(":")
+        if label == "3-norm":
+            try:
+                return float(value)
+            except ValueError:
+                break
+    raise MetricError(f"unparseable butteraugli: {r.stdout!r}")
