@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -158,76 +159,190 @@ class Search:
     def __init__(self, src: Source, work: Path):
         self.src = src
         self.work = work
+        #: What the walks spent, aggregated at the join — each lane counts its
+        #: own work while it runs, so the total is a sum of deterministic
+        #: parts rather than a shared counter racing across threads.
         self.probes = 0
         #: Of `probes`, the ones `refine` spent. Kept apart because the walk's
         #: cost and the refinement's cost move independently, and a single
         #: total would let a regression in one hide inside the other.
         self.refined = 0
 
-    def cheapest(self, codec: codec_mod.Codec, limit: int) -> Walked | None:
-        """The fewest bytes this codec can reach `FLOOR` in, under `limit`, or
-        None — with the measured bracket the winner sits in, for `refine`.
+    def walk(self, codec: codec_mod.Codec, quiet: bool = False
+             ) -> tuple[Walked | None, int, bool]:
+        """One codec's whole walk, alone: its cheapest good-enough encoding
+        under the input's own size, the measured bracket `refine` needs, what
+        it spent, and whether a probe hit the clock line.
 
-        Every rung of its ladder, in order. That is the whole of the algorithm,
-        and it is deliberately not a search: the binary search it replaces
-        assumed that quality rises with the knob, and 19 of 28 measured
-        `png/posterise` ladders walk backwards, by as much as 42 points. The
-        cost of assuming it is not paid where the curve is ugly, either — on one
-        AVIF the curve dips 0.12 points across a target of 90 and the bisection
-        walked past the encoding that met it to settle 48% larger.
+        Alone is the point. The sequential search handed each codec the limit
+        its predecessors had set, and that was a real economy — but run the
+        ladders side by side and an inherited limit depends on finishing
+        order, which makes the set of measurements a property of the
+        scheduler. Bounded by the input alone, what a walk measures is a
+        function of the image and nothing else: every lane can run beside
+        every other, and the choice between them is a pure minimum after the
+        join. The price, replayed over the archive's cached sweep, is +13%
+        of probes for the encodings the old pruning skipped; the bisection
+        below buys them back and more.
 
-        Cheaper than trying everything sounds, because of `limit`: the size of
-        the smallest good-enough encoding found so far, anywhere. A rung that is
-        not smaller than that cannot win however good it is, so the walk stops
-        there and every encoding above it goes unmade. That is where the saving
-        is — on a one-megapixel AVIF the encoder takes 5.3 seconds against the
-        metric's 0.19, so skipping a probe is worth twenty-eight times skipping
-        a measurement. Pixel-exact codecs run first because they always clear
-        the floor, so they set a tight `limit` before anything expensive starts.
+        Within a ladder the walk climbs rung by rung exactly as it always
+        did, except where the codec declares `rises`: there the below-floor
+        rungs — 67% of the sequential search's whole clock, spent proving
+        encodings not good enough — are bisected past on the quality verdict
+        alone, and the climb resumes at the crossing under the same rules as
+        ever. The moment any rung refuses to encode or to grade, the
+        bisection stops trusting position and the rest of the ladder walks
+        linear. Replayed over the cached corpus, winners and refine brackets
+        are identical to the sequential walk's on 143 of 143 images, at 12%
+        fewer probes than it spent even with the pruning gone.
 
-        Stopping rather than skipping assumes the rungs above are no smaller.
-        That is exactly backwards for `png/lossless`, whose knob is an oxipng
-        effort level — but a ladder whose sizes only fall never trips the test
-        in the first place, so the assumption costs nothing there. What it can
+        Past the crossing the climb pays two rungs on one clock: the moment
+        a rung's size clears the stop rule, the next rung's encoder starts
+        beside the current rung's grading. Nothing is speculative in it —
+        the climb only ever breaks on a size it learns before it grades, so
+        the sequential walk already paid that next encode on every path
+        that reaches it. Same probes, same decisions, and the ladder's
+        serial spine — encoder, judge, encoder, judge — folds to whichever
+        of the two runs longer.
+
+        The climb still stops at the first rung no smaller than the best so
+        far, and stopping rather than skipping assumes the rungs above are no
+        smaller. That is exactly backwards for `png/lossless`, whose knob is
+        an oxipng effort level — but a ladder whose sizes only fall never
+        trips the test, so the assumption costs nothing there. What it can
         cost anywhere else is what `levers.stop_rule_cost` measures, and the
-        honest reason to keep it is that the price has been measured and stayed
-        small, not that nothing has gone visibly wrong.
+        honest reason to keep it is that the price has been measured and
+        stayed small, not that nothing has gone visibly wrong.
+
+        A `Timeout` is not a failure, in one direction only: alone — the
+        rerun `_chosen` grants a lane that timed out in company, serial even
+        against its own lookahead — a probe over the line is the same failed
+        rung it always was, but in company it proves nothing, so the lane
+        stops and asks to be rerun alone rather than let the company this
+        search created decide which candidates exist.
         """
-        best: Candidate | None = None
-        below: int | None = None
-        bracket: int | None = None
+        work = self.work / codec.name.replace("/", ".")
+        if work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+        rungs = codec.rungs(self.src)
+        bound = len(self.src.data)
         stem = codec.name.replace("/", ".")
-        for knob in codec.rungs(self.src):
-            out = self.work / f"{stem}-{knob}{source.EXTENSION[codec.fmt]}"
-            self.probes += 1
-            if not codec.encode(self.src, knob, out, self.work):
-                continue
-            size = out.stat().st_size
-            if size >= limit:
-                break
+        spent = 0
+        encoded: dict[int, tuple[bool, int, Path]] = {}
+        graded: dict[int, Candidate | None] = {}
+
+        def raw(i: int) -> tuple[bool, int, Path]:
+            out = work / f"{stem}-{rungs[i]}{source.EXTENSION[codec.fmt]}"
             try:
-                q = metric.quality(self.src.display, out, codec.fmt,
-                                   self.work, tag=f"p{self.probes}")
-            except metric.MetricError:
-                continue
-            got = Candidate(out, size, q, codec.name, knob)
-            if got.good_enough:
-                best, limit, bracket = got, size, below
-            else:
-                below = knob
-        return None if best is None else Walked(best, bracket)
+                ok = codec.encode(self.src, rungs[i], out, work)
+            except codec_mod.Timeout:
+                if not quiet:
+                    raise
+                ok = False
+            return ok, out.stat().st_size if ok else 0, out
+
+        #: The one encode running ahead of the climb, if any. Launched only
+        #: after the current rung's size has cleared the stop rule — the
+        #: exact condition under which the sequential walk reaches the next
+        #: iteration and pays this encode itself — and always consumed by
+        #: the very next `encode`, which is where its `Timeout` surfaces.
+        #: Never launched on the quiet rerun, whose promise is a lane with
+        #: no company at all — not even its own.
+        ahead: tuple[int, Future] | None = None
+
+        def encode(i: int) -> tuple[bool, int, Path]:
+            nonlocal spent, ahead
+            if i not in encoded:
+                spent += 1
+                if ahead is not None and ahead[0] == i:
+                    fut = ahead[1]
+                    ahead = None
+                    encoded[i] = fut.result()
+                else:
+                    encoded[i] = raw(i)
+            return encoded[i]
+
+        def grade(i: int) -> Candidate | None:
+            if i not in graded:
+                _, size, out = encoded[i]
+                try:
+                    q = metric.quality(self.src.display, out, codec.fmt,
+                                       work, tag=f"k{rungs[i]}")
+                    graded[i] = Candidate(out, size, q, codec.name, rungs[i])
+                except metric.MetricError:
+                    graded[i] = None
+            return graded[i]
+
+        try:
+            start: int = 0
+            below: int | None = None
+            if codec.rises and len(rungs) > 2:
+                lo, hi = -1, len(rungs)
+                found: int | None = None
+                stuck: int | None = None
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    ok, _, _ = encode(mid)
+                    got = grade(mid) if ok else None
+                    if got is None:
+                        stuck = lo + 1
+                        break
+                    if got.good_enough:
+                        hi, found = mid, mid
+                    else:
+                        lo, below = mid, rungs[mid]
+                if stuck is not None:
+                    start = stuck
+                else:
+                    start = len(rungs) if found is None else found
+
+            best: Candidate | None = None
+            bracket: int | None = None
+            limit = bound
+            with ThreadPoolExecutor(max_workers=1) as lookahead:
+                for i in range(start, len(rungs)):
+                    ok, size, _ = encode(i)
+                    if not ok:
+                        continue
+                    if size >= limit:
+                        break
+                    if (not quiet and i + 1 < len(rungs)
+                            and i + 1 not in encoded):
+                        ahead = (i + 1, lookahead.submit(raw, i + 1))
+                    got = grade(i)
+                    if got is None:
+                        continue
+                    if got.good_enough:
+                        best, limit, bracket = got, got.size, below
+                    else:
+                        below = rungs[i]
+            return (None if best is None else Walked(best, bracket)), spent, False
+        except codec_mod.Timeout:
+            return None, spent, True
 
     def probe(self, codec: codec_mod.Codec, knob: int) -> Candidate | None:
-        """One knob, encoded and measured. What every rung of `cheapest` pays."""
+        """One knob, encoded and measured. What every step of `refine` pays.
+
+        Runs after the join, on a machine the walks have gone quiet on, so a
+        timeout here is the clock line itself and answers exactly as a failed
+        encode always has.
+        """
+        work = self.work / "refine"
+        work.mkdir(parents=True, exist_ok=True)
         stem = codec.name.replace("/", ".")
-        out = self.work / f"{stem}-{knob}{source.EXTENSION[codec.fmt]}"
+        out = work / f"{stem}-{knob}{source.EXTENSION[codec.fmt]}"
         self.probes += 1
-        if not codec.encode(self.src, knob, out, self.work):
+        try:
+            ok = codec.encode(self.src, knob, out, work)
+        except codec_mod.Timeout:
+            return None
+        if not ok:
             return None
         size = out.stat().st_size
         try:
             q = metric.quality(self.src.display, out, codec.fmt,
-                               self.work, tag=f"p{self.probes}")
+                               work, tag=f"r{self.probes}")
         except metric.MetricError:
             return None
         return Candidate(out, size, q, codec.name, knob)
@@ -335,21 +450,40 @@ def _chosen(data: bytes, work: Path) -> Result:
     search = Search(src, work / "probe")
     (work / "probe").mkdir(parents=True, exist_ok=True)
 
-    # Pixel-exact codecs first: they are cheap, they keep every pixel, and
-    # whatever they produce is a floor that prunes everything else hard.
+    # Every applicable codec walks at once, each in its own lane. Exact-first
+    # is no longer an economy — every lane is bounded by the input alone — it
+    # is the tie: at equal bytes the pixel-exact encoding wins, then the
+    # registry's own order, which is exactly the preference the sequential
+    # walk expressed by running them first. The order is spelled out because
+    # equal byte counts genuinely happen — seven corpus images tie at their
+    # winning size — and a tie a scheduler resolves is output that depends on
+    # scheduling.
+    order = {c.name: i for i, c in enumerate(codec_mod.REGISTRY)}
     ordered = sorted(codec_mod.codecs_for(src), key=lambda c: not c.exact)
+    with ThreadPoolExecutor(max_workers=max(1, len(ordered))) as lanes:
+        ran = list(lanes.map(search.walk, ordered))
 
-    # The input is a candidate like any other. It kept every pixel, so it clears
-    # the floor by definition and wins unless something smaller also clears it —
-    # which is also why nothing bigger can ever be emitted, and why a passthrough
-    # needs no special case to produce.
+    # The input is a candidate like any other. It kept every pixel, so it
+    # clears the floor by definition and wins unless something strictly
+    # smaller also clears it — every lane's bound is the input's own size, so
+    # nothing bigger can ever be emitted and a passthrough needs no special
+    # case to produce.
     best: Walked | None = None
     winner: codec_mod.Codec | None = None
-    limit = len(data)
-    for codec in ordered:
-        got = search.cheapest(codec, limit)
-        if got is not None:
-            best, limit, winner = got, got.candidate.size, codec
+    key: tuple | None = None
+    for codec, (walked, spent, timed_out) in zip(ordered, ran):
+        if timed_out:
+            # The lanes are done and the machine is quiet: the one that hit
+            # the clock in company gets its walk alone, where the line means
+            # what it has always meant.
+            walked, again, _ = search.walk(codec, quiet=True)
+            spent += again
+        search.probes += spent
+        if walked is None:
+            continue
+        k = (walked.candidate.size, not codec.exact, order[codec.name])
+        if key is None or k < key:
+            key, best, winner = k, walked, codec
 
     if best is None:
         return unchanged("nothing smaller was good enough", search.probes)

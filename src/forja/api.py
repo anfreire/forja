@@ -73,12 +73,14 @@ GATE = threading.BoundedSemaphore(JOBS)
 def jobs() -> int:
     """How many searches may run at once — `FORJA_JOBS`, default 2.
 
-    The one operational lever the served doors own. The search itself is
-    sequential and its encoders are pinned to the threading the corpus was
-    measured with, so across images is the only place parallelism exists —
-    and each image in flight holds working memory at the metric's ~180
-    bytes per pixel, which makes this a RAM budget before it is a CPU one.
-    The MCP door borrows this same number for its own throttle.
+    The one operational lever the served doors own, and it is a RAM budget
+    before it is a CPU one: a search runs its codec ladders in parallel now,
+    but the working set belongs almost entirely to the metric — ~180 bytes
+    per pixel while a measurement runs — and `metric` holds every
+    measurement in the process to this same number. Admitting searches and
+    measurements by one count keeps the peak where it has always been:
+    jobs times the biggest image in flight. The MCP door borrows this same
+    number for its own throttle.
 
     Validated loudly, because a count under one is not a smaller setting —
     it is a server that can never answer anything.

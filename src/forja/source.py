@@ -193,6 +193,18 @@ def jpeg_strip(data: bytes, keep_icc: bytes | None, keep_exif: bytes | None) -> 
 # double application.
 
 
+def _avif_describe(path: Path) -> str:
+    """One `avifdec -i` printout, shared by every question asked of it.
+
+    The transforms and the colour signalling live in the same listing and
+    `load` needs both, so parsing one run twice spares a process launch on
+    every AVIF loaded. The metric's view of a candidate asks only for the
+    transforms and pays what it always paid: one launch.
+    """
+    return subprocess.run(["avifdec", "-i", str(path)],
+                          capture_output=True, text=True).stdout
+
+
 def avif_transforms(path: Path) -> dict:
     """Read irot / imir / clap back out of an AVIF, via libavif's own parser.
 
@@ -203,9 +215,12 @@ def avif_transforms(path: Path) -> dict:
     ourselves would be a second implementation of the one calculation the
     spec makes subtle enough to get wrong.
     """
-    r = subprocess.run(["avifdec", "-i", str(path)], capture_output=True, text=True)
+    return _parse_transforms(_avif_describe(path))
+
+
+def _parse_transforms(info: str) -> dict:
     out: dict = {}
-    for line in r.stdout.splitlines():
+    for line in info.splitlines():
         line = line.strip()
         if line.startswith("* irot"):
             out["irot"] = int(line.split(":")[1].strip())
@@ -277,10 +292,13 @@ def avif_colour(path: Path) -> tuple[tuple[int, int, int] | None, bool]:
     labelled as PQ, invisible while the metric ignored CICP and caught the
     moment it stopped.
     """
-    r = subprocess.run(["avifdec", "-i", str(path)], capture_output=True, text=True)
+    return _parse_colour(_avif_describe(path))
+
+
+def _parse_colour(info: str) -> tuple[tuple[int, int, int] | None, bool]:
     got: dict[str, int] = {}
     full: bool | None = None
-    for line in r.stdout.splitlines():
+    for line in info.splitlines():
         line = line.strip()
         for label, key in (("* Color Primaries", "p"), ("* Transfer Char.", "t"),
                            ("* Matrix Coeffs.", "m")):
@@ -487,6 +505,20 @@ def webp_icc(data: bytes) -> bytes | None:
     return None
 
 
+def webp_vp8l(data: bytes) -> bool:
+    """Whether a WebP's pixels are coded losslessly — a `VP8L` bitstream,
+    bare or as a chunk inside the extended `VP8X` container."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    at, end = 12, min(len(data), 8 + int.from_bytes(data[4:8], "little"))
+    while at + 8 <= end:
+        if data[at : at + 4] == b"VP8L":
+            return True
+        size = int.from_bytes(data[at + 4 : at + 8], "little")
+        at += 8 + size + (size & 1)
+    return False
+
+
 def png_insert_chunks(data: bytes, chunks: bytes) -> bytes:
     """Put colour chunks back, ahead of PLTE and IDAT as the spec requires."""
     if not chunks:
@@ -681,7 +713,8 @@ def load(path: str | Path, workdir: Path) -> Source:
         orientation = jpeg_orientation(data)
         components, subsampling = jpeg_frame(data)
 
-    transforms = avif_transforms(path) if fmt == "avif" else {}
+    described = _avif_describe(path) if fmt == "avif" else ""
+    transforms = _parse_transforms(described) if fmt == "avif" else {}
     if transforms:
         # The metric grades what a viewer sees, and a viewer sees the clean
         # aperture in its rendered orientation. The reference stays the full
@@ -693,7 +726,7 @@ def load(path: str | Path, workdir: Path) -> Source:
         display = display_geometry(display, transforms, workdir,
                                    "display_geometry.png")
     colour_chunks = png_colour_chunks(data) if fmt == "png" else b""
-    cicp, full_range = (avif_colour(path) if fmt == "avif" else (None, True))
+    cicp, full_range = (_parse_colour(described) if fmt == "avif" else (None, True))
 
     return Source(
         transforms=transforms, colour_chunks=colour_chunks,

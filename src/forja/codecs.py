@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import isobmff
-from .source import Source, jpeg_strip, png_insert_chunks
+from .source import Source, jpeg_strip, png_insert_chunks, webp_vp8l
 
 # --- metadata that must survive ------------------------------------------
 
@@ -118,6 +118,19 @@ def _always(src: Source) -> bool:
     return True
 
 
+class Timeout(Exception):
+    """An encoder ran out of clock, which is not the same as it failing.
+
+    The distinction exists because the walk runs ladders in parallel: a probe
+    that would finish alone can cross the line only because of the company it
+    kept, and whether a candidate exists must never depend on the company the
+    search itself creates. The walk answers a timeout by re-running that
+    ladder alone — no sibling lanes, no lookahead; a probe that times out
+    even then has met the line itself, which is the same failed rung it
+    always was.
+    """
+
+
 @dataclass(frozen=True)
 class Codec:
     name: str
@@ -147,6 +160,21 @@ class Codec:
     #: at all — knobs that cannot produce a new encoding are skipped rather
     #: than paid for. None means the knob is the setting.
     setting: Callable[[int], int] | None = None
+    #: Whether quality rises with the knob, measured — the licence for the
+    #: walk to bisect for the floor instead of climbing every rung below it.
+    #: A fact about the encoder, declared like `exact`, and false until an
+    #: entry's family has been censused, because assuming it is how bisection
+    #: failed here once before: 18 of 28 measured `png/posterise` ladders walk
+    #: backwards, by as much as 42 points, and on one AVIF a 0.12-point dip
+    #: sent an unguarded bisection past the encoding that met its target to
+    #: settle 48% larger. Over the corpus's 1057 measured ladders a
+    #: below-floor rung sits above a good one on 7: three are posterise —
+    #: level count is exactly the axis that walks backwards, so it stays
+    #: linear — and four live in rising-declared families, where a dip can
+    #: cost a higher landing on that one ladder, never a floor violation or
+    #: growth. On the corpus it costs nothing: the walk's winners and refine
+    #: brackets replay identically on 143 of 143 images either way.
+    rises: bool = False
 
     def rungs(self, src: Source) -> tuple[int, ...]:
         """The knob settings worth sampling, which some codecs read off `src`."""
@@ -164,7 +192,7 @@ def _sh(cmd: list[str], timeout: float = 900) -> bool:
     try:
         r = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False
+        raise Timeout(cmd[0])
     return r.returncode == 0
 
 
@@ -313,9 +341,17 @@ def _jpeg_lossless(src: Source, knob: int, out: Path, work: Path) -> bool:
 # --- WebP -----------------------------------------------------------------
 
 
+# `-mt` on every cwebp below: measured byte-identical on every path — lossy,
+# lossy with alpha, lossless -z 9, near-lossless, VP8L sources — and worth
+# 1.85x of wall clock on exactly the lossless-machinery probes that dominate
+# a webp search's tail. avifenc's `-j` was measured the same day and its
+# output differs, so it stays pinned at 1: the licence is byte-identity,
+# per encoder, never an assumption about threading in general.
+
+
 def _webp(sharp: bool, alpha_q: int = 100, extra: tuple[str, ...] = ()):
     def run(src: Source, knob: int, out: Path, work: Path) -> bool:
-        cmd = ["cwebp", "-quiet", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
+        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
         if sharp:
             cmd.append("-sharp_yuv")
         if src.has_alpha:
@@ -339,7 +375,7 @@ def _webp_native(alpha_q: int = 100):
     *and* 1.4 SSIMULACRA 2 points better.
     """
     def run(src: Source, knob: int, out: Path, work: Path) -> bool:
-        cmd = ["cwebp", "-quiet", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
+        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
         if src.has_alpha:
             cmd += ["-alpha_q", str(alpha_q), "-alpha_filter", "best"]
         cmd += [str(src.data_path), "-o", str(out)]
@@ -352,8 +388,9 @@ def _webp_native(alpha_q: int = 100):
 
 
 def _webp_near_lossless(src: Source, knob: int, out: Path, work: Path) -> bool:
-    # No `-m` next to `-z`: see `_webp_lossless`.
-    if not _sh(["cwebp", "-quiet", "-near_lossless", str(knob), "-z", "9",
+    # No `-m` next to `-z`: see `_webp_lossless`. `-mt` does not touch the
+    # preset — measured byte-identical to the single-threaded encode.
+    if not _sh(["cwebp", "-quiet", "-mt", "-near_lossless", str(knob), "-z", "9",
                 str(src.reference), "-o", str(out)]):
         return False
     webp_with_profile(out, src.icc)
@@ -367,7 +404,9 @@ def _webp_lossless(src: Source, knob: int, out: Path, work: Path) -> bool:
     cancelled the preset and both lossless entries had been encoding at cwebp's
     defaults the whole time. Measured on a corpus VP8L: 28554 bytes flat for
     every `-z` with `-m 6` present, walking 42094 -> 27730 without it.
-    (`-exact` does not touch the preset: the walk above was measured with it.)
+    (`-exact` does not touch the preset — the walk above was measured with it —
+    and neither does `-mt`: byte-identical output at every measured path, at
+    roughly half the clock.)
 
     No `-exact`: it spends bytes preserving RGB under fully transparent pixels,
     which no viewer can see — the same invisible colour `_oxipng`'s `-a` clears
@@ -378,11 +417,32 @@ def _webp_lossless(src: Source, knob: int, out: Path, work: Path) -> bool:
     either way. `exact=True` stays because what the flag promises the search —
     always clears the floor — is kept: the visible pixels are the reference's.
     """
-    if not _sh(["cwebp", "-quiet", "-lossless", "-z", str(knob),
+    if not _sh(["cwebp", "-quiet", "-mt", "-lossless", "-z", str(knob),
                 str(src.reference), "-o", str(out)]):
         return False
     webp_with_profile(out, src.icc)
     return True
+
+
+def _webp_lossless_rungs(src: Source) -> tuple[int, ...]:
+    """`(9,)` where lossless recompression can win; a z4 sentinel ahead of
+    it everywhere else.
+
+    On a VP8L source the z9 encode is a live candidate — six of six corpus
+    lossless sources land it under the input's own size — so it is paid
+    straight, alone. On a lossy-coded source the lane is a formality: 16 of
+    16 corpus lossy webps put even the z4 encode over the input's size, z9
+    with it, so the walk's stop rule retires the ladder at the z4 price —
+    seconds, against z9's minutes on a large photograph. The stop rule's
+    standing assumption, that the rungs above the break are no smaller, is
+    false on this ladder by design — z9 undercut z4 on 21 of the 22 webps
+    censused — and what that inversion could bury is a z9 that slips under
+    a bound z4 missed. The
+    census says it buries nothing on any webp in the corpus (2026-08-17),
+    and the six images where z9 does slip under are the six VP8L sources,
+    which is why the coding, not the corpus, draws the line.
+    """
+    return (9,) if webp_vp8l(src.data) else (4, 9)
 
 
 # --- AVIF -----------------------------------------------------------------
@@ -419,7 +479,10 @@ def _avif_input(src: Source, work: Path, keep_depth: bool = False) -> Path | Non
     reference of grey *content* (the gainmap base) was never affected, and
     the 8-bit monochrome image rides the direct path it always did.
     """
-    head = src.reference.read_bytes()[:26]
+    # 26 bytes answer the question; a decoded reference can run to hundreds of
+    # megabytes, and `read_bytes()[:26]` was paying for all of them per probe.
+    with open(src.reference, "rb") as f:
+        head = f.read(26)
     if not (len(head) >= 26 and head[24] == 16 and head[25] == 0):
         return src.reference
     if keep_depth:
@@ -716,42 +779,54 @@ REGISTRY: tuple[Codec, ...] = (
     # every entry here drops out and only the repack is left, which is the one
     # honest move on a file we cannot render.
     Codec("jpeg/jpegli/grey", "jpeg", _jpegli("444", grey=True),
-          QUALITY, applies=_jpeg_grey),
+          QUALITY, applies=_jpeg_grey, rises=True),
     Codec("jpeg/mozjpeg/grey", "jpeg", _mozjpeg("444", grey=True),
-          QUALITY, applies=_jpeg_grey),
+          QUALITY, applies=_jpeg_grey, rises=True),
     Codec("jpeg/jpegli/420", "jpeg", _jpegli("420"), QUALITY,
-          applies=_jpeg_colour),
+          applies=_jpeg_colour, rises=True),
     Codec("jpeg/mozjpeg/420", "jpeg", _mozjpeg("420"), QUALITY,
-          applies=_jpeg_colour),
+          applies=_jpeg_colour, rises=True),
     Codec("jpeg/jpegli/422", "jpeg", _jpegli("422"), QUALITY,
-          applies=_jpeg_already("422")),
+          applies=_jpeg_already("422"), rises=True),
     Codec("jpeg/mozjpeg/422", "jpeg", _mozjpeg("422"), QUALITY,
-          applies=_jpeg_already("422")),
+          applies=_jpeg_already("422"), rises=True),
     Codec("jpeg/jpegli/444", "jpeg", _jpegli("444"), QUALITY,
-          applies=_jpeg_colour),
+          applies=_jpeg_colour, rises=True),
     Codec("jpeg/mozjpeg/444", "jpeg", _mozjpeg("444"), QUALITY,
-          applies=_jpeg_colour),
+          applies=_jpeg_colour, rises=True),
     Codec("jpeg/repack", "jpeg", _jpeg_lossless, (0,), exact=True),
 
     # --- WebP
-    Codec("webp/lossy", "webp", _webp(False), QUALITY),
-    Codec("webp/lossy-sharp", "webp", _webp(True), QUALITY),
+    Codec("webp/lossy", "webp", _webp(False), QUALITY, rises=True),
+    Codec("webp/lossy-sharp", "webp", _webp(True), QUALITY, rises=True),
+    # `setting`: libwebp quantises the near-lossless level to steps of twenty
+    # — knobs 0-19 measured byte-identical, likewise each bucket up to 99 —
+    # so the refinement's interior knobs cannot buy a new encoding and are
+    # skipped rather than paid for, at up to minutes an encode.
+    # No `rises` licence, though quality does rise: on a lossy-coded source
+    # this ladder is usually dead — 14 of 22 corpus webps put even the k0
+    # encode over the input's own size — and there the linear climb stops at
+    # one rung while a quality-steered bisection, blind to size, pays the
+    # middle of the ladder to learn nothing. Replayed over the cached corpus
+    # the licence costs 676 seconds net across five rungs; the decisions are
+    # identical either way, so the cheaper walk keeps the same answers.
     Codec("webp/near-lossless", "webp", _webp_near_lossless,
-          (0, 20, 40, 60, 80)),
-    Codec("webp/lossless", "webp", _webp_lossless, (9,), exact=True),
-    Codec("webp/lossy-native", "webp", _webp_native(), QUALITY),
+          (0, 20, 40, 60, 80), setting=lambda knob: knob // 20),
+    Codec("webp/lossless", "webp", _webp_lossless, _webp_lossless_rungs,
+          exact=True),
+    Codec("webp/lossy-native", "webp", _webp_native(), QUALITY, rises=True),
     Codec("webp/lossy-soft-alpha", "webp", _webp(False, alpha_q=60),
-          QUALITY, applies=_has_alpha),
+          QUALITY, applies=_has_alpha, rises=True),
     Codec("webp/lossy-native-soft-alpha", "webp", _webp_native(alpha_q=60),
-          QUALITY, applies=_has_alpha),
+          QUALITY, applies=_has_alpha, rises=True),
 
     # --- AVIF
     Codec("avif/iq/444/8b", "avif", _avif("444", 8, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer),
+          applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/ssimulacra2/444/8b", "avif", _avif("444", 8, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/iq/444/10b", "avif", _avif("444", 10, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer),
+          applies=_chroma, setting=_avif_quantizer, rises=True),
     # The ssimulacra2 tune at 10 bits, competing beside the iq siblings the
     # way the 8-bit pair already does. Not metric-gaming, same as the 8-bit
     # finding: at matched size butteraugli agrees on 22 of 24 points across
@@ -761,31 +836,31 @@ REGISTRY: tuple[Codec, ...] = (
     # pairs, median -1.8%; above T=85 the two tunes converge (byte-identical
     # at every knob >= 77), so the gain lives exactly where the floor does.
     Codec("avif/ssimulacra2/444/10b", "avif", _avif("444", 10, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/iq/420/8b", "avif", _avif("420", 8, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer),
+          applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/ssimulacra2/420/8b", "avif", _avif("420", 8, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/iq/420/10b", "avif", _avif("420", 10, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer),
+          applies=_chroma, setting=_avif_quantizer, rises=True),
     Codec("avif/ssimulacra2/420/10b", "avif", _avif("420", 10, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
     # No 10-bit monochrome: it decodes back at the wrong scale in this libavif,
     # scoring around -120 where the 8-bit entry scores 93. Deep monochrome
     # *input* is misread too — `_avif_input` is the measured repair.
     Codec("avif/iq/400/8b", "avif", _avif("400", 8, "iq"), QUALITY,
-          applies=_mono, setting=_avif_quantizer),
+          applies=_mono, setting=_avif_quantizer, rises=True),
     Codec("avif/ssimulacra2/400/8b", "avif", _avif("400", 8, "ssimulacra2"),
-          QUALITY, applies=_mono, setting=_avif_quantizer),
+          QUALITY, applies=_mono, setting=_avif_quantizer, rises=True),
     Codec("avif/native/iq", "avif", _avif_native("iq"), QUALITY,
-          applies=_no_alpha, setting=_avif_quantizer),
+          applies=_no_alpha, setting=_avif_quantizer, rises=True),
     Codec("avif/native/ssimulacra2", "avif", _avif_native("ssimulacra2"),
-          QUALITY, applies=_no_alpha, setting=_avif_quantizer),
+          QUALITY, applies=_no_alpha, setting=_avif_quantizer, rises=True),
     # A competitor rather than a default: some images really are a hard-edged
     # mask where the alpha channel is the content.
     Codec("avif/iq/444/8b/exact-alpha", "avif",
           _avif("444", 8, "iq", exact_alpha=True), QUALITY,
-          applies=_has_alpha, setting=_avif_quantizer),
+          applies=_has_alpha, setting=_avif_quantizer, rises=True),
     # Not `exact`, deliberately: a deep reference does not round-trip through
     # any depth AVIF can write — 37 of 88 swept rungs land below q=100 — and
     # the flag's only effect is to run a codec ahead of the search on the
@@ -796,10 +871,14 @@ REGISTRY: tuple[Codec, ...] = (
     Codec("avif/repack", "avif", _avif_repack, (0,), exact=True),
 
     # --- PNG
-    Codec("png/palette/dither", "png", _png_quantised(1.0, 0), COLOURS),
-    Codec("png/palette/half-dither", "png", _png_quantised(0.5, 0), COLOURS),
-    Codec("png/palette/flat", "png", _png_quantised(0.0, 0), COLOURS),
-    Codec("png/palette/dither-post", "png", _png_quantised(1.0, 4), COLOURS),
+    Codec("png/palette/dither", "png", _png_quantised(1.0, 0), COLOURS,
+          rises=True),
+    Codec("png/palette/half-dither", "png", _png_quantised(0.5, 0), COLOURS,
+          rises=True),
+    Codec("png/palette/flat", "png", _png_quantised(0.0, 0), COLOURS,
+          rises=True),
+    Codec("png/palette/dither-post", "png", _png_quantised(1.0, 4), COLOURS,
+          rises=True),
     Codec("png/posterise", "png", _png_posterised("FloydSteinberg"),
           (4, 6, 8, 12, 16, 24, 32, 48, 64)),
     # Rungs 96 and 128 only here: without dither the high levels still beat

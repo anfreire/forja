@@ -26,14 +26,37 @@ the same path it always did, byte for byte. That is most of any corpus.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import threading
 from pathlib import Path
 
 from .source import (SRGB, Undecodable, avif_transforms, cicp_srgb_args,
-                     display_geometry, jpeg_icc, jpeg_strip, png_cicp, png_icc,
-                     strip_png_chunks, webp_icc)
+                     display_geometry, jpeg_frame, jpeg_icc, jpeg_strip,
+                     png_cicp, png_icc, strip_png_chunks, webp_icc)
 
 WORST = -100.0  # SSIMULACRA 2 is unbounded below; this is well past unusable
+
+def _slots() -> int:
+    """`FORJA_JOBS` as a count, quietly falling back to the default of 2.
+
+    The served doors validate the same variable loudly before they open a
+    socket; here a nonsense value must not turn `import forja` into a crash.
+    """
+    try:
+        return max(1, int(os.environ.get("FORJA_JOBS", "2")))
+    except ValueError:
+        return 2
+
+
+#: How many measurements may hold pixels at once, process-wide. A measurement
+#: is the working set's whole story — ~180 bytes per pixel while one runs, and
+#: nothing else here comes close — so this is the RAM lever, and it is the same
+#: number the served doors admit work by: `FORJA_JOBS`. The walk may encode
+#: many ladders at once; it measures through here, so the peak stays exactly
+#: where the sequential search kept it: jobs times the biggest image in flight.
+_MEASURING = threading.BoundedSemaphore(_slots())
+
 
 class MetricError(RuntimeError):
     pass
@@ -100,20 +123,15 @@ def _viewable(path: Path, fmt: str, work: Path, tag: str) -> Path:
             if r.returncode != 0 or not rgb.exists():
                 raise MetricError(f"cannot render {path.name}")
             return _stripped(to_srgb(rgb, work, tag), work, f"{tag}_flat")
+        if _components(data) == 4:
+            # Four-component (CMYK/YCCK) JPEG, which libjxl will not read.
+            # Render it the way a viewer would instead of declaring the file
+            # unmeasurable — from the file as it stands, profile included,
+            # because for CMYK the profile *is* the definition of the colour
+            # and the reference was rendered through it too.
+            return _rendered_jpeg(path, work, tag)
         out.write_bytes(jpeg_strip(data, None, None))
-        if _readable(out):
-            return out
-        # Four-component (CMYK/YCCK) JPEG, which libjxl will not read. Render
-        # it the way a viewer would instead of declaring the file unmeasurable
-        # — from the file as it stands, profile included, because for CMYK the
-        # profile *is* the definition of the colour and the reference was
-        # rendered through it too.
-        rgb = work / f"{tag}_rgb.png"
-        r = subprocess.run(["magick", str(path), "-quiet", str(rgb)],
-                           capture_output=True)
-        if r.returncode != 0 or not rgb.exists():
-            raise MetricError(f"cannot render {path.name}")
-        return rgb
+        return out
     out = work / f"{tag}.png"
     if fmt == "png":
         out.write_bytes(path.read_bytes())
@@ -173,16 +191,72 @@ def _stripped(png: Path, work: Path, tag: str) -> Path:
     return flat
 
 
+def _components(data: bytes) -> int | None:
+    """The start-of-frame component count, or None when the header defeats
+    the parser.
+
+    `jpeg_frame` is not a total parser — a truncated frame header can raise —
+    and an unknown count must decide nothing: the caller scores the file
+    directly, and the lazy `_readable` diagnostic sorts out a refusal.
+    """
+    try:
+        return jpeg_frame(data)[0]
+    except Exception:
+        return None
+
+
+def _rendered_jpeg(path: Path, work: Path, tag: str) -> Path:
+    """A JPEG as a viewer would decode it, for the files libjxl will not read."""
+    rgb = work / f"{tag}_rgb.png"
+    r = subprocess.run(["magick", str(path), "-quiet", str(rgb)],
+                       capture_output=True)
+    if r.returncode != 0 or not rgb.exists():
+        raise MetricError(f"cannot render {path.name}")
+    return rgb
+
+
 def _readable(path: Path) -> bool:
+    """Whether libjxl's reader will take this file at all.
+
+    A full self-comparison — the same O(pixels) as a real score — which is
+    why it no longer runs up front: it used to precede every unprofiled JPEG
+    measurement and was 24-50% of the metric's cost there, spent discovering
+    a component count `jpeg_frame` reads from six bytes of header. It
+    survives as the diagnostic behind a failed direct score, reproducing
+    exactly the decision the up-front probe used to make, paid only when
+    something actually refuses.
+    """
     r = subprocess.run(["ssimulacra2", str(path), str(path)], capture_output=True)
     return r.returncode == 0
 
 
+def _judged(binary: str, reference: Path, candidate: Path, fmt: str,
+            work: Path, tag: str) -> subprocess.CompletedProcess:
+    """Run a judge over the viewable candidate, falling back the way the
+    old pre-check would have.
+
+    A direct-fed JPEG the judge refuses gets one `_readable` diagnostic: if
+    libjxl cannot read the file, it is rendered the way a viewer would and
+    judged again — the choice the eager probe used to make for every file,
+    now made only for the one that failed. If libjxl *can* read it, the
+    failure was never about the candidate's coding, and the original error
+    stands untouched.
+    """
+    view = _viewable(candidate, fmt, work, tag)
+    r = subprocess.run([binary, str(reference), str(view)],
+                       capture_output=True, text=True)
+    if (r.returncode != 0 and fmt == "jpeg" and view.suffix == ".jpg"
+            and not _readable(view)):
+        view = _rendered_jpeg(candidate, work, tag)
+        r = subprocess.run([binary, str(reference), str(view)],
+                           capture_output=True, text=True)
+    return r
+
+
 def quality(reference: Path, candidate: Path, fmt: str, work: Path, tag: str = "cand") -> float:
     """SSIMULACRA 2 of `candidate` against `reference`. 100 is bit-exact."""
-    view = _viewable(candidate, fmt, work, tag)
-    r = subprocess.run(["ssimulacra2", str(reference), str(view)],
-                       capture_output=True, text=True)
+    with _MEASURING:
+        r = _judged("ssimulacra2", reference, candidate, fmt, work, tag)
     if r.returncode != 0:
         raise MetricError(f"ssimulacra2 failed: {r.stderr.strip()[:200]}")
     try:
@@ -206,9 +280,8 @@ def butteraugli(reference: Path, candidate: Path, fmt: str, work: Path,
     where the 3-norm disagrees on 13.0%: half the noise, for free, in the one
     instrument whose job is to break ties.
     """
-    view = _viewable(candidate, fmt, work, tag)
-    r = subprocess.run(["butteraugli_main", str(reference), str(view)],
-                       capture_output=True, text=True)
+    with _MEASURING:
+        r = _judged("butteraugli_main", reference, candidate, fmt, work, tag)
     if r.returncode != 0:
         raise MetricError(f"butteraugli failed: {r.stderr.strip()[:200]}")
     for line in r.stdout.splitlines():

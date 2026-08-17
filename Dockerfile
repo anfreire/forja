@@ -16,6 +16,7 @@ ARG DAV1D=1.5.3
 ARG LIBYUV=6067afde563c3946eebd94f146b3824ab7a97a9c
 ARG LIBAVIF=v1.3.0
 ARG LIBJXL=v0.11.2
+ARG JPEGLI=031a0077f5799a6041004267fc12b956c1f52a20
 ARG MOZJPEG=08265790774cd0714832c9e675522acbe5581437
 ARG OXIPNG=10.1.1
 ARG PNGQUANT=2.18.0
@@ -66,6 +67,7 @@ ARG DAV1D
 ARG LIBYUV
 ARG LIBAVIF
 ARG LIBJXL
+ARG JPEGLI
 ARG MOZJPEG
 ARG IMAGEMAGICK
 
@@ -105,16 +107,34 @@ RUN git clone --depth 1 -b $LIBAVIF https://github.com/AOMediaCodec/libavif /s \
         -DAVIF_CODEC_DAV1D=SYSTEM -DAVIF_LIBYUV=SYSTEM -DAVIF_BUILD_APPS=ON \
     && ninja -C /s/b install && rm -rf /s
 
-# cjpegli, and the judge: ssimulacra2 with butteraugli for the second opinion.
+# The judge: ssimulacra2, with butteraugli for the second opinion.
 RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
         -b $LIBJXL https://github.com/libjxl/libjxl /s \
     && cmake -S /s -B /s/b -G Ninja -DBUILD_SHARED_LIBS=OFF \
         -DBUILD_TESTING=OFF -DJPEGXL_ENABLE_DEVTOOLS=ON \
         -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF \
         -DJPEGXL_ENABLE_MANPAGES=OFF -DJPEGXL_ENABLE_JNI=OFF \
-    && cmake --build /s/b --target cjpegli ssimulacra2 butteraugli_main \
-    && install /s/b/tools/cjpegli /s/b/tools/ssimulacra2 \
-        /s/b/tools/butteraugli_main /usr/local/bin \
+    && cmake --build /s/b --target ssimulacra2 butteraugli_main \
+    && install /s/b/tools/ssimulacra2 /s/b/tools/butteraugli_main \
+        /usr/local/bin \
+    && rm -rf /s
+
+# cjpegli, from the standalone repo the encoder graduated to — not the copy
+# still riding inside libjxl under the same version number. They are not the
+# same encoder: on grayscale input the bundled copy answers -q 87 with
+# quantisation nearly twice as coarse, 8 dB apart on the corpus's dark
+# monochrome image, and the archive's jpeg/*/grey bytes reproduce against
+# this build alone.
+RUN git init /s && git -C /s fetch --depth 1 \
+        https://github.com/google/jpegli $JPEGLI \
+    && git -C /s checkout FETCH_HEAD \
+    && git -C /s submodule update --init --recursive --depth 1 \
+    && cmake -S /s -B /s/b -G Ninja -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF -DJPEGXL_ENABLE_BENCHMARK=OFF \
+        -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
+        -DJPEGXL_ENABLE_JNI=OFF \
+    && cmake --build /s/b --target cjpegli \
+    && install /s/b/tools/cjpegli /usr/local/bin \
     && rm -rf /s
 
 # mozcjpeg / mozjpegtran.
