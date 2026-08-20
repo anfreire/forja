@@ -49,13 +49,108 @@ def _slots() -> int:
         return 2
 
 
-#: How many measurements may hold pixels at once, process-wide. A measurement
-#: is the working set's whole story — ~180 bytes per pixel while one runs, and
-#: nothing else here comes close — so this is the RAM lever, and it is the same
-#: number the served doors admit work by: `FORJA_JOBS`. The walk may encode
-#: many ladders at once; it measures through here, so the peak stays exactly
-#: where the sequential search kept it: jobs times the biggest image in flight.
-_MEASURING = threading.BoundedSemaphore(_slots())
+def _ram() -> int | None:
+    """The bytes of memory this process can actually see, or None.
+
+    The cgroup limit first, because inside a fenced container the machine's
+    total is a lie; the machine's total otherwise. Read once, at import.
+    """
+    try:
+        text = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if text.isdigit():
+            return int(text)
+    except OSError:
+        pass
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+class _Admission:
+    """Admits measurements by the pixels they hold, not by their count.
+
+    A measurement is the working set's whole story — ~180 bytes per pixel
+    while one runs (measured; `docs/config.md` carries the reasoning), and
+    nothing else here comes close. A fixed count of slots therefore priced
+    every image at the biggest image's cost: two icons queued behind each
+    other as if each held gigabytes. Charging actual pixels against a
+    budget of half the visible RAM keeps the same promise — the metric
+    cannot blow the machine — while letting small measurements run beside
+    each other the way they always could have.
+
+    First come, first admitted, strictly: a large measurement at the head
+    of the line blocks smaller ones that would fit, which is the price of
+    never starving it. An image over the whole budget is charged the whole
+    budget and runs alone rather than deadlocking. When the RAM cannot be
+    read, the budget falls back to the served doors' old worst case —
+    `FORJA_JOBS` slots of the API's 64-megapixel line.
+    """
+
+    def __init__(self, budget: int):
+        self.budget = max(1, budget)
+        self.free = self.budget
+        self.serving = 0
+        self.next = 0
+        self.door = threading.Condition()
+
+    def __enter__(self) -> "_Admission":
+        raise TypeError("admit pixels: use `with _MEASURING.holding(pixels)`")
+
+    def holding(self, pixels: int):
+        return _Held(self, min(max(1, pixels), self.budget))
+
+
+class _Held:
+    def __init__(self, admission: _Admission, need: int):
+        self.admission = admission
+        self.need = need
+
+    def __enter__(self) -> None:
+        a = self.admission
+        with a.door:
+            me = a.next
+            a.next += 1
+            while a.serving != me or a.free < self.need:
+                a.door.wait()
+            a.free -= self.need
+            a.serving += 1
+            a.door.notify_all()
+
+    def __exit__(self, *exc) -> None:
+        a = self.admission
+        with a.door:
+            a.free += self.need
+            a.door.notify_all()
+
+
+def _budget() -> int:
+    ram = _ram()
+    if ram is None:
+        return _slots() * 64_000_000
+    return int(ram / 2 / 180)
+
+
+def _pixels(png: Path) -> int:
+    """Width times height, straight from the IHDR the reference always has.
+
+    Every reference this module measures against is a PNG our own pipeline
+    wrote, and a PNG's first chunk is IHDR by specification — 26 bytes
+    answer the question. A header that fails to parse is charged as the
+    API's whole pixel line rather than trusted to be small.
+    """
+    try:
+        with open(png, "rb") as f:
+            head = f.read(24)
+        if head[12:16] == b"IHDR":
+            return (int.from_bytes(head[16:20], "big")
+                    * int.from_bytes(head[20:24], "big"))
+    except OSError:
+        pass
+    return 64_000_000
+
+
+_MEASURING = _Admission(_budget())
 
 
 class MetricError(RuntimeError):
@@ -255,7 +350,7 @@ def _judged(binary: str, reference: Path, candidate: Path, fmt: str,
 
 def quality(reference: Path, candidate: Path, fmt: str, work: Path, tag: str = "cand") -> float:
     """SSIMULACRA 2 of `candidate` against `reference`. 100 is bit-exact."""
-    with _MEASURING:
+    with _MEASURING.holding(_pixels(reference)):
         r = _judged("ssimulacra2", reference, candidate, fmt, work, tag)
     if r.returncode != 0:
         raise MetricError(f"ssimulacra2 failed: {r.stderr.strip()[:200]}")
@@ -280,7 +375,7 @@ def butteraugli(reference: Path, candidate: Path, fmt: str, work: Path,
     where the 3-norm disagrees on 13.0%: half the noise, for free, in the one
     instrument whose job is to break ties.
     """
-    with _MEASURING:
+    with _MEASURING.holding(_pixels(reference)):
         r = _judged("butteraugli_main", reference, candidate, fmt, work, tag)
     if r.returncode != 0:
         raise MetricError(f"butteraugli failed: {r.stderr.strip()[:200]}")

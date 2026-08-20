@@ -12,14 +12,18 @@ nothing downstream is calibrated against this list.
 
 from __future__ import annotations
 
+import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import isobmff
-from .source import Source, jpeg_strip, png_insert_chunks, webp_vp8l
+import numpy as np
+
+from . import isobmff, palette
+from .source import (RENDERING_CHUNKS, Source, jpeg_strip, png_insert_chunks,
+                     webp_vp8l)
 
 # --- metadata that must survive ------------------------------------------
 
@@ -160,6 +164,31 @@ class Codec:
     #: at all — knobs that cannot produce a new encoding are skipped rather
     #: than paid for. None means the knob is the setting.
     setting: Callable[[int], int] | None = None
+    #: A cheap-effort twin of `run`, where the family has one worth having:
+    #: same encoder, same knob, the effort flags dropped. Two jobs, neither
+    #: of them the answer. Its bisection's crossing seeds the full lane's
+    #: own search for the floor, which is why it runs whether or not anyone
+    #: watches; and for a watcher its climb proves a floor-clearing
+    #: candidate in seconds where the full effort takes a minute, streamed
+    #: as best-so-far and takeable early. The settled result is the full
+    #: walk's, byte for byte. Declared only where the encode dominates the
+    #: probe (WebP's -m 6 -pass 10 was measured 27x the clock of the
+    #: default encode at 38 MP for 6.6% of bytes; aom's slow speeds are the
+    #: same story); a JPEG probe is almost all metric, so a cheap JPEG
+    #: encode would scout nothing — and seed nothing, the grades being the
+    #: cost either way.
+    scout: Callable[[Source, int, Path, Path], bool] | None = None
+    #: Whether this codec carries an animation through whole. False until
+    #: proven, like `rises`, because the metric cannot catch a lie here: it
+    #: grades the one frame a still viewer sees, so a lane that flattened a
+    #: hundred frames to one scored 84 and shipped — measured, on a 102-frame
+    #: corpus APNG, before this flag existed. Only `png/lossless` earns it:
+    #: the pinned oxipng, seeing a real `acTL`, disables every reduction and
+    #: recompresses each frame in place, verified on all five corpus APNGs
+    #: (frame controls identical, 64-96% of source). An animated source runs
+    #: nothing else, and the search checks the promise on every candidate
+    #: rather than extending trust (`Search` holds them to `Source.playback`).
+    animates: bool = False
     #: Whether quality rises with the knob, measured — the licence for the
     #: walk to bisect for the floor instead of climbing every rung below it.
     #: A fact about the encoder, declared like `exact`, and false until an
@@ -349,13 +378,18 @@ def _jpeg_lossless(src: Source, knob: int, out: Path, work: Path) -> bool:
 # per encoder, never an assumption about threading in general.
 
 
-def _webp(sharp: bool, alpha_q: int = 100, extra: tuple[str, ...] = ()):
+def _webp(sharp: bool, alpha_q: int = 100, extra: tuple[str, ...] = (),
+          effort: bool = True):
     def run(src: Source, knob: int, out: Path, work: Path) -> bool:
-        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
+        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob)]
+        if effort:
+            cmd += ["-m", "6", "-pass", "10", "-af"]
         if sharp:
             cmd.append("-sharp_yuv")
         if src.has_alpha:
-            cmd += ["-alpha_q", str(alpha_q), "-alpha_filter", "best"]
+            cmd += ["-alpha_q", str(alpha_q)]
+            if effort:
+                cmd += ["-alpha_filter", "best"]
         cmd += list(extra)
         cmd += [str(src.reference), "-o", str(out)]
         if not _sh(cmd):
@@ -366,7 +400,7 @@ def _webp(sharp: bool, alpha_q: int = 100, extra: tuple[str, ...] = ()):
     return run
 
 
-def _webp_native(alpha_q: int = 100):
+def _webp_native(alpha_q: int = 100, effort: bool = True):
     """Re-encode a WebP from the WebP, not from a decoded copy of it.
 
     cwebp reads WebP directly and keeps the YUV planes as they are. Going out
@@ -375,9 +409,13 @@ def _webp_native(alpha_q: int = 100):
     *and* 1.4 SSIMULACRA 2 points better.
     """
     def run(src: Source, knob: int, out: Path, work: Path) -> bool:
-        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob), "-m", "6", "-pass", "10", "-af"]
+        cmd = ["cwebp", "-quiet", "-mt", "-q", str(knob)]
+        if effort:
+            cmd += ["-m", "6", "-pass", "10", "-af"]
         if src.has_alpha:
-            cmd += ["-alpha_q", str(alpha_q), "-alpha_filter", "best"]
+            cmd += ["-alpha_q", str(alpha_q)]
+            if effort:
+                cmd += ["-alpha_filter", "best"]
         cmd += [str(src.data_path), "-o", str(out)]
         if not _sh(cmd):
             return False
@@ -516,9 +554,11 @@ def avif_speed(src: Source) -> int:
     return 6
 
 
-def _avif(yuv: str, depth: int, tune: str, exact_alpha: bool = False):
+def _avif(yuv: str, depth: int, tune: str, exact_alpha: bool = False,
+          speed: int | None = None):
     def run(src: Source, knob: int, out: Path, work: Path) -> bool:
-        cmd = ["avifenc", "-q", str(knob), "-s", str(avif_speed(src)), "-j", "1",
+        cmd = ["avifenc", "-q", str(knob),
+               "-s", str(avif_speed(src) if speed is None else speed), "-j", "1",
                "-y", yuv, "-d", str(depth), "-a", f"color:tune={tune}",
                "--ignore-exif", "--ignore-xmp"]
         # Alpha follows colour quality unless asked otherwise. Pinning it to
@@ -565,7 +605,7 @@ def _transform_args(src: Source) -> list[str]:
     return args
 
 
-def _avif_native(tune: str):
+def _avif_native(tune: str, speed: int | None = None):
     """Re-encode an AVIF through raw YUV rather than through RGB.
 
     Same reasoning as the WebP native path and a larger effect: at matched
@@ -579,7 +619,8 @@ def _avif_native(tune: str):
         if not y4m.exists():
             if not _sh(["avifdec", "-j", "1", str(src.data_path), str(y4m)]):
                 return False
-        cmd = ["avifenc", "-q", str(knob), "-s", str(avif_speed(src)), "-j", "1",
+        cmd = ["avifenc", "-q", str(knob),
+               "-s", str(avif_speed(src) if speed is None else speed), "-j", "1",
                "-a", f"color:tune={tune}", "--ignore-exif", "--ignore-xmp"]
         if src.icc:
             icc = work / "profile.icc"
@@ -712,6 +753,136 @@ def _png_posterised(dither: str):
     return run
 
 
+def _png_smoothed(src: Source, knob: int, out: Path, work: Path) -> bool:
+    """A 256-colour dithered quantisation whose index map deflate can read.
+
+    pngquant chooses each pixel's entry by colour alone; `palette.smooth`
+    then lets flat regions settle onto runs, under the guards and with the
+    receipts that module's docstring carries. The knob is `rel`, the error a
+    swap may add in `palette._distance` units — walked large to small, since
+    more smoothing means fewer bytes and less quality, like any quality dial
+    read backwards. The base quantisation and the decoded reference are paid
+    once per search and shared by every rung.
+    """
+    base = work / "base.png"
+    if not base.exists():
+        if not _sh(["pngquant", "--floyd=1.0", "--speed", "1", "--strip",
+                    "--force", "--output", str(base), "256", "--",
+                    str(src.reference)]):
+            return False
+    got = palette.read(base)
+    if got is None:
+        return False
+    index, rgb, alpha = got
+    ref = work / "reference.npy"
+    if ref.exists():
+        raster = np.load(ref)
+    else:
+        raster = palette.magick_rgba(src.reference,
+                                      (index.shape[1], index.shape[0]))
+        if raster is None:
+            return False
+        np.save(ref, raster)
+    smoothed = palette.smooth(index, rgb, alpha, raster, knob)
+    palette.write(smoothed, rgb, alpha, out)
+    if not _oxipng(out):
+        return False
+    png_restore_colour(out, src)
+    return True
+
+
+#: What `png_pack` will hand to ECT, and with which search depth. The joint
+#: palette-order × filter × zopfli search is where the bytes are — measured
+#: −3.9% on the smoothed screenshot against oxipng's own max — but it costs
+#: minutes, so the deep search is reserved for files small enough to finish
+#: and everything larger gets the plain pass. Pure clock governance, like
+#: `avif_speed` and `_oxipng`'s levels; the thresholds decide nothing about
+#: quality because the pass is kept only when pixel-identical and smaller.
+_PACK_DEEP = 512_000
+_PACK_MOST = 2_000_000
+
+
+def png_pack(path: Path, work: Path) -> bool:
+    """One ECT pass over the PNG that is about to ship. Kept three-ways safe:
+    only if it is smaller, only if ImageMagick decodes both files to the very
+    same RGBA raster, and only if every rendering chunk (and pHYs) survived —
+    the file is the winner already, so failing any test just keeps it as is.
+
+    Runs once per image, on the settled winner alone: the archive priced a
+    zopfli-class pass on every rung at 4.1× the rung cost for −0.13% and
+    declined it; the winner-only pass keeps the gain a search can bank
+    (−1.3% to −3.9% on the probe files) without buying every rung a slower
+    clock.
+    """
+    size = path.stat().st_size
+    if size > _PACK_MOST or shutil.which("ect") is None:
+        return False
+    before = path.read_bytes()
+    head = palette.ihdr(before)
+    if head is None:
+        return False
+    work.mkdir(parents=True, exist_ok=True)
+    packed = work / "packed.png"
+    packed.write_bytes(before)
+    cmd = ["ect", "-9", "--pal_sort=120"] if size <= _PACK_DEEP else ["ect", "-9"]
+    if not _sh(cmd + [str(packed)]):
+        return False
+    if packed.stat().st_size >= size:
+        return False
+    # ECT drops ancillary chunks it does not know (observed: sBIT). Its gain
+    # is all in the image data, so the dropped chunks go straight back —
+    # except tRNS, which is pixels: if that went missing, the raster check
+    # below is the one that must say so.
+    keep = frozenset(RENDERING_CHUNKS) | {"pHYs"}
+    lost = [k for k in _png_kinds(before)
+            if k in keep and k not in _png_kinds(packed.read_bytes())]
+    if lost:
+        packed.write_bytes(png_insert_chunks(
+            packed.read_bytes(), _png_take(before, lost)))
+    if packed.stat().st_size >= size:
+        return False
+    after = packed.read_bytes()
+    kinds = lambda data: sorted(k for k in _png_kinds(data)
+                                if k in keep or k == "tRNS")
+    if kinds(before) != kinds(after):
+        return False
+    a = palette.magick_rgba(path, (head[0], head[1]))
+    b = palette.magick_rgba(packed, (head[0], head[1]))
+    if a is None or b is None or not (a == b).all():
+        return False
+    path.write_bytes(after)
+    return True
+
+
+def _png_kinds(data: bytes) -> list[str]:
+    """Chunk kinds in order, IDAT and after excluded."""
+    out = []
+    i = 8
+    while i + 8 <= len(data):
+        length = int.from_bytes(data[i : i + 4], "big")
+        kind = data[i + 4 : i + 8].decode("latin1", "replace")
+        if kind == "IDAT":
+            break
+        out.append(kind)
+        i += 12 + length
+    return out
+
+
+def _png_take(data: bytes, wanted: list[str]) -> bytes:
+    """The named pre-IDAT chunks, raw and in their original order."""
+    out = bytearray()
+    i = 8
+    while i + 8 <= len(data):
+        length = int.from_bytes(data[i : i + 4], "big")
+        kind = data[i + 4 : i + 8].decode("latin1", "replace")
+        if kind == "IDAT":
+            break
+        if kind in wanted:
+            out += data[i : i + 12 + length]
+        i += 12 + length
+    return bytes(out)
+
+
 # --- what each codec needs of an image ------------------------------------
 #
 # One predicate per requirement, named for the requirement rather than for the
@@ -797,8 +968,10 @@ REGISTRY: tuple[Codec, ...] = (
     Codec("jpeg/repack", "jpeg", _jpeg_lossless, (0,), exact=True),
 
     # --- WebP
-    Codec("webp/lossy", "webp", _webp(False), QUALITY, rises=True),
-    Codec("webp/lossy-sharp", "webp", _webp(True), QUALITY, rises=True),
+    Codec("webp/lossy", "webp", _webp(False), QUALITY, rises=True,
+          scout=_webp(False, effort=False)),
+    Codec("webp/lossy-sharp", "webp", _webp(True), QUALITY, rises=True,
+          scout=_webp(True, effort=False)),
     # `setting`: libwebp quantises the near-lossless level to steps of twenty
     # — knobs 0-19 measured byte-identical, likewise each bucket up to 99 —
     # so the refinement's interior knobs cannot buy a new encoding and are
@@ -814,19 +987,26 @@ REGISTRY: tuple[Codec, ...] = (
           (0, 20, 40, 60, 80), setting=lambda knob: knob // 20),
     Codec("webp/lossless", "webp", _webp_lossless, _webp_lossless_rungs,
           exact=True),
-    Codec("webp/lossy-native", "webp", _webp_native(), QUALITY, rises=True),
+    Codec("webp/lossy-native", "webp", _webp_native(), QUALITY, rises=True,
+          scout=_webp_native(effort=False)),
     Codec("webp/lossy-soft-alpha", "webp", _webp(False, alpha_q=60),
-          QUALITY, applies=_has_alpha, rises=True),
+          QUALITY, applies=_has_alpha, rises=True,
+          scout=_webp(False, alpha_q=60, effort=False)),
     Codec("webp/lossy-native-soft-alpha", "webp", _webp_native(alpha_q=60),
-          QUALITY, applies=_has_alpha, rises=True),
+          QUALITY, applies=_has_alpha, rises=True,
+          scout=_webp_native(alpha_q=60, effort=False)),
 
-    # --- AVIF
+    # --- AVIF. The scouts ride avifenc's own speed dial, pinned at 8: the
+    # slow speeds are where the encode's 24-35x-the-metric cost lives.
     Codec("avif/iq/444/8b", "avif", _avif("444", 8, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer, rises=True),
+          applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("444", 8, "iq", speed=8)),
     Codec("avif/ssimulacra2/444/8b", "avif", _avif("444", 8, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("444", 8, "ssimulacra2", speed=8)),
     Codec("avif/iq/444/10b", "avif", _avif("444", 10, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer, rises=True),
+          applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("444", 10, "iq", speed=8)),
     # The ssimulacra2 tune at 10 bits, competing beside the iq siblings the
     # way the 8-bit pair already does. Not metric-gaming, same as the 8-bit
     # finding: at matched size butteraugli agrees on 22 of 24 points across
@@ -836,31 +1016,41 @@ REGISTRY: tuple[Codec, ...] = (
     # pairs, median -1.8%; above T=85 the two tunes converge (byte-identical
     # at every knob >= 77), so the gain lives exactly where the floor does.
     Codec("avif/ssimulacra2/444/10b", "avif", _avif("444", 10, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("444", 10, "ssimulacra2", speed=8)),
     Codec("avif/iq/420/8b", "avif", _avif("420", 8, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer, rises=True),
+          applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("420", 8, "iq", speed=8)),
     Codec("avif/ssimulacra2/420/8b", "avif", _avif("420", 8, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("420", 8, "ssimulacra2", speed=8)),
     Codec("avif/iq/420/10b", "avif", _avif("420", 10, "iq"), QUALITY,
-          applies=_chroma, setting=_avif_quantizer, rises=True),
+          applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("420", 10, "iq", speed=8)),
     Codec("avif/ssimulacra2/420/10b", "avif", _avif("420", 10, "ssimulacra2"),
-          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_chroma, setting=_avif_quantizer, rises=True,
+          scout=_avif("420", 10, "ssimulacra2", speed=8)),
     # No 10-bit monochrome: it decodes back at the wrong scale in this libavif,
     # scoring around -120 where the 8-bit entry scores 93. Deep monochrome
     # *input* is misread too — `_avif_input` is the measured repair.
     Codec("avif/iq/400/8b", "avif", _avif("400", 8, "iq"), QUALITY,
-          applies=_mono, setting=_avif_quantizer, rises=True),
+          applies=_mono, setting=_avif_quantizer, rises=True,
+          scout=_avif("400", 8, "iq", speed=8)),
     Codec("avif/ssimulacra2/400/8b", "avif", _avif("400", 8, "ssimulacra2"),
-          QUALITY, applies=_mono, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_mono, setting=_avif_quantizer, rises=True,
+          scout=_avif("400", 8, "ssimulacra2", speed=8)),
     Codec("avif/native/iq", "avif", _avif_native("iq"), QUALITY,
-          applies=_no_alpha, setting=_avif_quantizer, rises=True),
+          applies=_no_alpha, setting=_avif_quantizer, rises=True,
+          scout=_avif_native("iq", speed=8)),
     Codec("avif/native/ssimulacra2", "avif", _avif_native("ssimulacra2"),
-          QUALITY, applies=_no_alpha, setting=_avif_quantizer, rises=True),
+          QUALITY, applies=_no_alpha, setting=_avif_quantizer, rises=True,
+          scout=_avif_native("ssimulacra2", speed=8)),
     # A competitor rather than a default: some images really are a hard-edged
     # mask where the alpha channel is the content.
     Codec("avif/iq/444/8b/exact-alpha", "avif",
           _avif("444", 8, "iq", exact_alpha=True), QUALITY,
-          applies=_has_alpha, setting=_avif_quantizer, rises=True),
+          applies=_has_alpha, setting=_avif_quantizer, rises=True,
+          scout=_avif("444", 8, "iq", exact_alpha=True, speed=8)),
     # Not `exact`, deliberately: a deep reference does not round-trip through
     # any depth AVIF can write — 37 of 88 swept rungs land below q=100 — and
     # the flag's only effect is to run a codec ahead of the search on the
@@ -879,6 +1069,13 @@ REGISTRY: tuple[Codec, ...] = (
           rises=True),
     Codec("png/palette/dither-post", "png", _png_quantised(1.0, 4), COLOURS,
           rises=True),
+    # The 256-colour quantisation with its index map re-drawn for deflate —
+    # the receipts are `palette`'s docstring. The knob is the error a swap
+    # may add, walked large to small: more smoothing is fewer bytes at less
+    # quality, so the ladder ascends like any other. `refine` is off because
+    # the knob's interior is uncensused, and the family is not declared
+    # `rises` for the same reason.
+    Codec("png/palette/smooth", "png", _png_smoothed, (6, 4, 2), refine=False),
     Codec("png/posterise", "png", _png_posterised("FloydSteinberg"),
           (4, 6, 8, 12, 16, 24, 32, 48, 64)),
     # Rungs 96 and 128 only here: without dither the high levels still beat
@@ -887,7 +1084,8 @@ REGISTRY: tuple[Codec, ...] = (
     # its curve.
     Codec("png/posterise-flat", "png", _png_posterised("None"),
           (4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)),
-    Codec("png/lossless", "png", _png_lossless(False), (0, 1, 2), exact=True),
+    Codec("png/lossless", "png", _png_lossless(False), (0, 1, 2), exact=True,
+          animates=True),
     # A 16-bit source almost never needs 16 bits; halving the depth is invisible
     # far more often than not, and the metric is what decides.
     Codec("png/lossless/8bit", "png", _png_lossless(True), (0, 1, 2),
@@ -897,4 +1095,7 @@ REGISTRY: tuple[Codec, ...] = (
 
 def codecs_for(src: Source) -> list[Codec]:
     """Every way this particular image could reasonably be written."""
-    return [c for c in REGISTRY if c.fmt == src.fmt and c.applies(src)]
+    fit = [c for c in REGISTRY if c.fmt == src.fmt and c.applies(src)]
+    if src.playback is not None:
+        fit = [c for c in fit if c.animates]
+    return fit

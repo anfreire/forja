@@ -40,10 +40,13 @@ docker compose --profile web up
 ```
 
 Open http://localhost:8080 and drop images — each comes back smaller, with
-the receipt, and a batch forges through a queue you can watch. The search
-is exhaustive: a real photo takes minutes, and the page shows a typical
-time for each. The first build compiles every encoder from pinned source
-and takes a while; it happens once.
+the receipt. The search is exhaustive and a real photo takes minutes, so
+the bench shows the work as it happens — every probe paid, the best result
+proven so far — and that best is yours to take at any moment, fully judged
+and above the floor. Close the tab, sleep the laptop, lose the Wi-Fi: the
+forge keeps working, and the page picks its jobs back up when you return.
+The first build compiles every encoder from pinned source and takes a
+while; it happens once.
 
 The other doors, each opt-in:
 
@@ -73,9 +76,11 @@ measured reasons the doc states plainly.
 
 ## API
 
-One endpoint: POST the image to `/`, the smaller image comes back, the
-receipt rides in `Forja-*` headers. Batch is parallelism, not a second
-endpoint. The contract is one page: [docs/api.md](docs/api.md).
+POST the image to `/`, the smaller image comes back, the receipt rides in
+`Forja-*` headers. POST it to `/jobs` instead and the answer survives the
+wire: watch the search, take the best so far, or come back for the settled
+result. Batch is parallelism, not a second endpoint. The contract is one
+page: [docs/api.md](docs/api.md).
 
 <details>
 <summary>the short version</summary>

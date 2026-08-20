@@ -14,16 +14,18 @@ read by `docker compose`; put them in the command, the environment, or an
 | `FORJA_BIND` | `127.0.0.1` | the address published ports bind to              |
 | `FORJA_WORK` | `.`         | the directory the MCP door serves as `/work`     |
 
-## RAM is governed by jobs, not by a cap
+## RAM governs itself, by pixels
 
 A search runs its codec ladders in parallel, but the working set belongs
 almost entirely to the metric — measured at **~180 bytes per pixel** while
-one measurement runs, with every encoder far behind — and `FORJA_JOBS`
-bounds concurrent measurements across the whole process, searches and
-ladders alike. So the peak is what it has always been: a 12-megapixel
-photo holds around 2.2 GB per slot, the API's 64-megapixel line bounds one
-slot at ~11.5 GB, and you budget `FORJA_JOBS × your biggest images`
-against your RAM. The default of 2 suits a machine with headroom.
+one measurement runs, with every encoder far behind. The metric admits
+measurements against that number directly: each one is charged its actual
+pixels against a budget of **half the memory the process can see** (the
+cgroup limit inside a fenced container, the machine's total otherwise),
+first come, first admitted. Small images run beside each other; a
+12-megapixel photo is charged ~2.2 GB; one over the whole budget runs
+alone. There is nothing to set: `FORJA_JOBS` paces how many *images* are
+in the fire at once, and the RAM peak holds at any setting.
 
 There is deliberately no RAM-cap knob. A cgroup memory cap does not ration
 the search — it kills a probe mid-encode, and the search reads a killed

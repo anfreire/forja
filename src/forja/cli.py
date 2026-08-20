@@ -26,7 +26,7 @@ from .search import Result, best
 #: fail every lossy candidate and ship the input back untouched. Both are
 #: silent plausible output, which is the one failure this tool does not permit.
 BINARIES = ("magick", "cjpegli", "mozcjpeg", "mozjpegtran", "cwebp", "dwebp",
-            "avifenc", "avifdec", "oxipng", "pngquant", "ssimulacra2")
+            "avifenc", "avifdec", "oxipng", "pngquant", "ect", "ssimulacra2")
 
 
 def missing() -> list[str]:

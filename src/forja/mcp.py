@@ -16,10 +16,9 @@ hand it the working directory as a volume and speak its paths —
 a path to reach.
 
 `FORJA_JOBS` (default 2) bounds how many compressions run at once across
-tool calls — the same bound the HTTP door keeps, for the same reason: each
-image in flight holds working memory at the metric's ~180 bytes per pixel.
-An agent fanning out calls waits its turn instead of multiplying gigabyte
-working sets.
+tool calls — the same pace the HTTP door keeps. An agent fanning out calls
+waits its turn; the RAM itself is the metric's own business, admitted by
+pixels against the memory it can see.
 
 The transport is stdio unless `--http` asks for the network form on
 0.0.0.0:8000 (endpoint `/mcp`), which is how the composed stack runs it. The

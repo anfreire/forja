@@ -23,6 +23,7 @@ ARG PNGQUANT=2.18.0
 ARG IMAGEQUANT_SYS=4.1.0
 ARG IMAGEQUANT=4.4.1
 ARG IMAGEMAGICK=7.1.2-27
+ARG ECT=ab3f68bf4f0b1fdfb1646c6c70aa54a59d2515bb
 
 # oxipng and pngquant, from their own toolchain. pngquant is the C frontend
 # over the Rust imagequant engine, and the engine decides every palette, so
@@ -70,11 +71,12 @@ ARG LIBJXL
 ARG JPEGLI
 ARG MOZJPEG
 ARG IMAGEMAGICK
+ARG ECT
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build meson nasm perl git ca-certificates \
-        pkg-config libpng-dev libjpeg62-turbo-dev liblcms2-dev \
-        libgif-dev zlib1g-dev \
+        build-essential clang cmake ninja-build meson nasm perl git \
+        ca-certificates pkg-config libpng-dev libjpeg62-turbo-dev \
+        liblcms2-dev libgif-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 
@@ -147,6 +149,23 @@ RUN git init /s && git -C /s fetch --depth 1 \
     && install /s/b/cjpeg-static /usr/local/bin/mozcjpeg \
     && install /s/b/jpegtran-static /usr/local/bin/mozjpegtran \
     && rm -rf /s
+
+# ect — the deep PNG repack the winner gets once (palette-order x filter x
+# zopfli, searched jointly). Built with clang, deliberately: GCC 16 miscompiles
+# it into erratic segfaults (observed at -3 and -9 while -1 and -5 ran), and
+# the corpus numbers were produced by the clang build.
+RUN git init /s && git -C /s fetch --depth 1 \
+        https://github.com/fhanau/Efficient-Compression-Tool $ECT \
+    && git -C /s checkout FETCH_HEAD \
+    && git -C /s submodule update --init --depth 1 \
+    && cmake -S /s/src -B /s/b -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    && cmake --build /s/b -j"$(nproc)" \
+    && install /s/b/ect /usr/local/bin \
+    && rm -rf /s
+# Make, not Ninja, deliberately: ECT vendors mozjpeg as a CMake
+# ExternalProject with undeclared byproducts, which Ninja rejects
+# ("no known rule to make libjpeg.a") and Make builds fine.
 
 # magick, Q16-HDRI — the depth and dynamic range the CICP pipeline was
 # verified on — with exactly the delegates the core renders through.

@@ -111,12 +111,18 @@ def jpeg_orientation(data: bytes) -> int:
     return 1
 
 
-def jpeg_frame(data: bytes) -> tuple[int, str]:
-    """(component count, chroma sampling) read from the start-of-frame header.
+def jpeg_frame(data: bytes) -> tuple[int, str, int]:
+    """(component count, chroma sampling, sample precision) from the
+    start-of-frame header.
 
     Walked segment by segment: scanning for a 0xFFCn byte pair finds matches
     inside EXIF payloads and entropy data, which is how you end up believing a
     photograph has 159 colour components.
+
+    The precision is the frame's first byte, and it matters because nothing
+    here decodes more than 8 bits of JPEG: a 12-bit file used to die in the
+    decoder with its stack trace for a receipt, when the header had already
+    said all there was to know.
     """
     i = 2
     while i < len(data) - 1:
@@ -131,16 +137,17 @@ def jpeg_frame(data: bytes) -> tuple[int, str]:
         length = int.from_bytes(data[i + 2 : i + 4], "big")
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             frame = data[i + 4 : i + 2 + length]
+            precision = frame[0]
             ncomp = frame[5]
             if ncomp == 1:
-                return 1, "400"
+                return 1, "400", precision
             if ncomp != 3:
-                return ncomp, "other"
+                return ncomp, "other", precision
             h0, v0 = frame[7] >> 4, frame[7] & 15
             return 3, {(1, 1): "444", (2, 1): "422", (1, 2): "440",
-                       (2, 2): "420"}.get((h0, v0), "other")
+                       (2, 2): "420"}.get((h0, v0), "other"), precision
         i += 2 + length
-    return 3, "other"
+    return 3, "other", 8
 
 
 def jpeg_strip(data: bytes, keep_icc: bytes | None, keep_exif: bytes | None) -> bytes:
@@ -191,6 +198,31 @@ def jpeg_strip(data: bytes, keep_icc: bytes | None, keep_exif: bytes | None) -> 
 # renderer. That is not a bug to work around: it means the transforms are ours
 # to carry forward, and re-applying them on encode is correct rather than a
 # double application.
+
+
+def avif_animated(data: bytes) -> bool:
+    """Whether an AVIF is an image sequence: the `avis` brand declared as an
+    exact token of `ftyp`, or a top-level `moov` box — a sequence is a track,
+    and a track needs one. Read with the box parser rather than a byte scan,
+    because four letters prove nothing about where they sit.
+
+    Everything downstream decodes exactly one frame — avifdec is invoked
+    without `--index`, every lane encodes one PNG, the repack corrects `iloc`
+    and not the track tables — so a sequence that went any further would ship
+    with its animation gone, and did: nine corpus sequences re-encoded to
+    their first frame before this check existed.
+    """
+    from . import isobmff
+
+    for off, header, size, kind in isobmff._boxes(data):
+        if kind == b"moov":
+            return True
+        if kind == b"ftyp":
+            payload = data[off + header : off + size]
+            brands = [payload[i : i + 4] for i in range(8, len(payload) - 3, 4)]
+            if payload[:4] == b"avis" or b"avis" in brands:
+                return True
+    return False
 
 
 def _avif_describe(path: Path) -> str:
@@ -340,6 +372,69 @@ def strip_png_chunks(data: bytes, drop: frozenset[str] = COLOUR_CHUNKS) -> bytes
 #: obvious one, but `gAMA`/`cHRM`/`sRGB` describe the colour just as bindingly
 #: and seven of the twenty-eight PNGs in the corpus carry those and no profile.
 RENDERING_CHUNKS = frozenset({"iCCP", "sRGB", "gAMA", "cHRM", "cICP", "sBIT"})
+
+
+def png_playback(data: bytes) -> bytes | None:
+    """An APNG's playback, as one comparable value. None for a still PNG.
+
+    The metric grades what a still viewer sees, and for an animation that is
+    one frame of many: a candidate that dropped the other hundred and one
+    scored 84 here and shipped — a 102-frame boot animation delivered as 434
+    static bytes, measured on the corpus before this function existed. So an
+    animated source carries its playback as a fact, and the search refuses any
+    candidate whose playback is not identical.
+
+    The signature is everything a player acts on, read at chunk boundaries:
+    the canvas, `acTL`'s frame and loop counts, whether the default image is a
+    frame of the animation, and every `fcTL`'s geometry, delays, dispose and
+    blend — in order. It deliberately omits what an optimiser may rewrite
+    without touching playback: sequence numbers, which oxipng renumbers, and
+    the split of frame data into `fdAT`/`IDAT` chunks, which it merges the
+    same way it merges any IDAT.
+
+    Animation chunks arranged in a way this cannot vouch for — an `acTL`
+    after `IDAT`, a control chunk of the wrong length — raise `Undecodable`:
+    what cannot be read faithfully is passed through, never rewritten.
+    """
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    sig = bytearray()
+    fctls: list[bytes] = []
+    frames = idat_at = fctl_before_idat = 0
+    seen_actl = False
+    i = 8
+    while i + 8 <= len(data):
+        length = int.from_bytes(data[i : i + 4], "big")
+        kind = data[i + 4 : i + 8]
+        payload = data[i + 8 : i + 8 + length]
+        if kind == b"IHDR":
+            sig += payload[:8]  # canvas width and height
+        elif kind == b"acTL":
+            if seen_actl or idat_at or length != 8:
+                raise Undecodable("malformed APNG animation; not rewritten")
+            seen_actl = True
+            frames = int.from_bytes(payload[:4], "big")
+            sig += payload  # frame count and loop count
+        elif kind == b"fcTL":
+            if not seen_actl or length != 26:
+                raise Undecodable("malformed APNG animation; not rewritten")
+            if not idat_at:
+                fctl_before_idat = 1
+            fctls.append(payload[4:])  # all but the sequence number
+        elif kind == b"fdAT":
+            if not seen_actl or length < 4:
+                raise Undecodable("malformed APNG animation; not rewritten")
+        elif kind == b"IDAT" and not idat_at:
+            idat_at = i
+        i += 12 + length
+    if not seen_actl:
+        return None
+    if not frames or len(fctls) != frames:
+        raise Undecodable("malformed APNG animation; not rewritten")
+    sig += bytes([fctl_before_idat])
+    for fctl in fctls:
+        sig += fctl
+    return bytes(sig)
 
 
 def png_cicp(data: bytes) -> tuple[int, int] | None:
@@ -519,6 +614,26 @@ def webp_vp8l(data: bytes) -> bool:
     return False
 
 
+def webp_animated(data: bytes) -> bool:
+    """Whether a WebP is an animation: the `VP8X` animation flag, or an
+    `ANIM`/`ANMF` chunk at a real chunk boundary. Any of the three answers
+    yes — a flag and its chunks disagreeing is not a file to rewrite either.
+    Walked as chunks, never searched as bytes: the four letters of `ANIM`
+    occur happily inside an ICC profile."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    at, end = 12, min(len(data), 8 + int.from_bytes(data[4:8], "little"))
+    while at + 8 <= end:
+        kind = data[at : at + 4]
+        size = int.from_bytes(data[at + 4 : at + 8], "little")
+        if kind in (b"ANIM", b"ANMF"):
+            return True
+        if kind == b"VP8X" and size >= 1 and data[at + 8] & 0x02:
+            return True
+        at += 8 + size + (size & 1)
+    return False
+
+
 def png_insert_chunks(data: bytes, chunks: bytes) -> bytes:
     """Put colour chunks back, ahead of PLTE and IDAT as the spec requires."""
     if not chunks:
@@ -572,6 +687,11 @@ class Source:
     colour_chunks: bytes = b""          # PNG: iCCP/sRGB/gAMA/cHRM to carry over
     cicp: tuple[int, int, int] | None = None   # AVIF: colour signalling
     full_range: bool = True
+    #: The APNG playback signature, `png_playback`'s value. None for a still
+    #: image — which is every non-PNG here, because an animated WebP or AVIF
+    #: never becomes a Source at all. When set, only codecs that carry
+    #: animation run, and the search holds every candidate to this signature.
+    playback: bytes | None = None
 
     @property
     def pixels(self) -> int:
@@ -675,6 +795,23 @@ def load(path: str | Path, workdir: Path) -> Source:
     workdir.mkdir(parents=True, exist_ok=True)
     reference = workdir / "reference.png"
 
+    # An animation is not a harder image, it is a different thing: every
+    # decoder and encoder here handles exactly one frame, so past this point a
+    # sequence would quietly become its first frame — and the metric, grading
+    # that frame, would approve. A PNG animation is the one kind something
+    # here can faithfully rewrite, so it loads, carrying its playback.
+    if fmt == "webp" and webp_animated(data):
+        raise Undecodable("animated WebP; not rewritten")
+    if fmt == "avif" and avif_animated(data):
+        raise Undecodable("animated AVIF sequence; not rewritten")
+    playback = png_playback(data) if fmt == "png" else None
+    # Nothing here decodes more than eight bits of JPEG, and the frame header
+    # says so before any decoder is asked: refused here, the file passes
+    # through with its reason; refused by the decoder, it is a stack trace.
+    frame = jpeg_frame(data) if fmt == "jpeg" else None
+    if frame is not None and frame[2] > 8:
+        raise Undecodable(f"{frame[2]}-bit JPEG; not rewritten")
+
     if fmt == "avif":
         # ImageMagick has no AVIF delegate here; libavif's own decoder is also
         # the one that defines what the file means.
@@ -711,7 +848,7 @@ def load(path: str | Path, workdir: Path) -> Source:
         icc = jpeg_icc(data)
         exif = jpeg_exif(data)
         orientation = jpeg_orientation(data)
-        components, subsampling = jpeg_frame(data)
+        components, subsampling, _ = frame
 
     described = _avif_describe(path) if fmt == "avif" else ""
     transforms = _parse_transforms(described) if fmt == "avif" else {}
@@ -730,7 +867,7 @@ def load(path: str | Path, workdir: Path) -> Source:
 
     return Source(
         transforms=transforms, colour_chunks=colour_chunks,
-        cicp=cicp, full_range=full_range,
+        cicp=cicp, full_range=full_range, playback=playback,
         data=data, data_path=path, fmt=fmt, width=info["w"], height=info["h"],
         has_alpha=info["alpha"], depth=info["depth"],
         is_grey=info["type"].lower().startswith("grayscale")

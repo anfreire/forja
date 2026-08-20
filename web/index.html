@@ -207,8 +207,8 @@
         class="drag">let go<span class="punch">.</span></span></h1>
     <p class="promise">they come back smaller — same format, and the loss is
        not worth noticing.</p>
-    <p class="honest">a real photo takes minutes; the bench shows a typical
-       time for each.</p>
+    <p class="honest">a real photo takes a while; the bench shows the work
+       as it happens, and the best so far is yours to take.</p>
     <p class="ways">png · jpeg · webp · avif &nbsp;—&nbsp;
        <button id="pick" class="linky">choose files</button>, drop them
        anywhere, or paste</p>
@@ -264,36 +264,17 @@
     .catch(() => {});
   askCap();
 
-  /* Typical seconds per megapixel, p25-p75 (sorted, v[int(q*n)]) per
-     format, measured on the 149-image archive corpus: decoded dims from
-     magick identify / avifdec -i in the core image over corpus/images —
-     the same geometry createImageBitmap reports here — joined with the
-     secs of corpus/results/forja.jsonl. Rates are that machine's; each
-     finished forge on THIS one recalibrates the band, in memory only. */
-  const RATE = { jpeg: [19.7, 36.2], png: [14.9, 114.9],
-                 webp: [135.9, 384.7], avif: [95.2, 415.0] };
-  const tune = {};  // per-format multiplier learned from completed rows
-  const calibrate = (fmt, secs, mp) => {
-    if (!mp || !RATE[fmt]) return;
-    const mid = (RATE[fmt][0] + RATE[fmt][1]) / 2;
-    const k = Math.min(5, Math.max(.2, (secs / mp) / mid));
-    tune[fmt] = tune[fmt] ? (tune[fmt] + k) / 2 : k;
-  };
-  const band = it => {
-    if (!it.mp || !RATE[it.fmt]) return null;
-    const k = tune[it.fmt] || 1;
-    return [2 + it.mp * RATE[it.fmt][0] * k, 4 + it.mp * RATE[it.fmt][1] * k];
-  };
-  const spell = s => s < 90 ? `${Math.max(1, Math.round(s))}s`
-    : `${Math.max(2, Math.round(s / 60))} min`;
-  const typical = it => {
-    const b = band(it);
-    return b ? `typical ${spell(b[0])}–${spell(b[1])}` : "size unknown";
-  };
+  /* No predicted times. The forge reports what it has actually done —
+     probes paid, the best proven so far — and the clock reads what has
+     actually passed. An estimate that can be hours wrong is worse than
+     none; the honest number, forja already knows. */
   const clock = ms => {
     const s = Math.floor(ms / 1000);
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   };
+  const smaller = (it, size) => `−${((1 - size / srcSize(it)) * 100).toFixed(1)}%`;
+  const srcSize = it => it.file ? it.file.size : it.size;
+  const label = it => (it.file && it.file.name) || it.name || "pasted image";
 
   const FMT = { "image/png": "png", "image/jpeg": "jpeg",
                 "image/webp": "webp", "image/avif": "avif" };
@@ -326,9 +307,12 @@
   function intake(files) {
     const batch = [];
     for (const f of files || []) {
-      const it = { id: ++seq, file: f, fmt: format(f), state: "queued",
+      const it = { id: ++seq, file: f, name: f.name, size: f.size,
+                   fmt: format(f), state: "queued",
                    reason: "", retriable: true, mp: null, t0: 0, ms: 0,
-                   out: null, outUrl: null, codec: "", quality: "", note: "" };
+                   out: null, outUrl: null, codec: "", quality: "", note: "",
+                   job: null, es: null, probes: 0, best: null, phase: "",
+                   link: "", taken: false };
       if (!it.fmt) {
         it.state = "failed"; it.retriable = false;
         it.reason = "not a format forja speaks";
@@ -355,7 +339,8 @@
   let measuring = Promise.resolve();
   function measure() {
     for (const it of items) {
-      if (it.mp !== null || !["queued", "held"].includes(it.state) || !it.fmt)
+      if (it.mp !== null || !["queued", "held"].includes(it.state)
+          || !it.fmt || !it.file)
         continue;
       it.mp = 0;  // claimed; 0 renders as "size unknown"
       measuring = measuring.then(async () => {
@@ -376,55 +361,72 @@
   function pump() {
     if (paused) return render();
     for (const it of items) {
-      if (active() >= CAP.jobs) break;
+      // The jobs door benches its own queue; only the old door needs the
+      // page to hold work back until a slot frees.
+      if (legacy && active() >= CAP.jobs) break;
       if (it.state === "queued") forge(it);
     }
     render();
   }
 
+  /* Snapshots arrive per probe; the DOM is rebuilt at most once a frame. */
+  let renderAsked = false;
+  const queueRender = () => {
+    if (renderAsked) return;
+    renderAsked = true;
+    requestAnimationFrame(() => { renderAsked = false; render(); });
+  };
+
+  /* --- the jobs door: a forge the wire cannot kill. The page submits,
+     then merely watches; a dropped connection, a reload or a slept laptop
+     costs the reconnect and nothing else, and the best proven so far can
+     be taken at any moment. An API from before the jobs door gets the old
+     single-breath POST, tab open. --- */
+  let legacy = false;
+
+  const stored = () => {
+    try { return JSON.parse(localStorage.getItem("forja.jobs") || "{}"); }
+    catch { return {}; }
+  };
+  const remember = map => localStorage.setItem("forja.jobs", JSON.stringify(map));
+  const persist = it => {
+    const map = stored();
+    map[it.job] = { name: label(it), size: srcSize(it), fmt: it.fmt };
+    remember(map);
+  };
+  const bury = it => {  // the job is spent: stop watching, stop remembering
+    if (it.es) { it.es.close(); it.es = null; }
+    if (!it.job) return;
+    fetch(`/api/jobs/${it.job}`, { method: "DELETE" }).catch(() => {});
+    const map = stored();
+    delete map[it.job];
+    remember(map);
+    it.job = null;
+  };
+  const reason = async res => {
+    let text = (await res.text().catch(() => "")).trim();
+    if (text.startsWith("<")) text = "";  // a proxy's HTML page, not a reason
+    return text.replace(/^forja:\s*/, "")
+      || `the forge answered ${res.status} ${res.statusText.toLowerCase()}`.trim();
+  };
+
   async function forge(it) {
     it.state = "forging";
-    it.late = false;
+    it.phase = "";
     it.t0 = performance.now();
-    say(`${it.file.name || "image"} is in the fire`);
+    say(`${label(it)} is in the fire`);
+    if (legacy) return forgeLegacy(it);
     try {
-      const res = await fetch("/api", { method: "POST", body: it.file });
-      if (res.status === 503) {
-        it.state = "held";
-        const wait = 1000 * (parseInt(res.headers.get("Retry-After"), 10) || 30);
-        setTimeout(() => {
-          if (it.state === "held") { it.state = "queued"; pump(); }
-        }, Math.min(wait, 60000));
-        return;
+      const res = await fetch("/api/jobs", { method: "POST", body: it.file });
+      if (res.status === 404 || res.status === 405) {
+        legacy = true;  // an API from before the jobs door
+        return forgeLegacy(it);
       }
-      if (!res.ok) {
-        let text = (await res.text().catch(() => "")).trim();
-        if (text.startsWith("<")) text = "";  // a proxy's HTML page, not a reason
-        return fail(it, text.replace(/^forja:\s*/, "")
-          || `the forge answered ${res.status} ${res.statusText.toLowerCase()}`.trim());
-      }
-      const out = await res.blob();
-      it.ms = performance.now() - it.t0;  // the forge's time, not the browser's
-      const codec = res.headers.get("Forja-Codec");
-      if (!codec) return fail(it, "the answer carried no receipt — refused");
-      if (!out.size) return fail(it, "the answer was empty — refused");
-      if (out.size > it.file.size)
-        return fail(it, "the answer was larger than the input — refused");
-      if (codec !== "unchanged" && await sniff(out) !== it.fmt)
-        return fail(it, "the answer changed format — refused");
-      it.out = out;
-      it.codec = codec;
-      if (codec === "unchanged") {
-        it.state = "unchanged";
-        it.note = res.headers.get("Forja-Note") || "";
-        say(`${it.file.name || "image"} was already its smallest`);
-      } else {
-        it.state = "done";
-        it.quality = res.headers.get("Forja-Quality") || "";
-        calibrate(it.fmt, it.ms / 1000, it.mp);
-        const pct = (1 - out.size / it.file.size) * 100;
-        say(`${it.file.name || "image"} forged, ${pct.toFixed(1)}% smaller`);
-      }
+      if (res.status === 503) return holdBack(it, res);
+      if (!res.ok) return fail(it, await reason(res));
+      it.job = (await res.json()).job;
+      persist(it);
+      attach(it);
     } catch {
       fail(it, "the forge is not reachable — is the api container up?");
     } finally {
@@ -432,10 +434,148 @@
     }
   }
 
-  function fail(it, reason) {
+  function attach(it) {
+    const es = new EventSource(`/api/jobs/${it.job}/events`);
+    it.es = es;
+    es.onopen = () => { if (it.link) { it.link = ""; queueRender(); } };
+    es.onmessage = e => {
+      const snap = JSON.parse(e.data);
+      it.link = "";
+      it.probes = snap.probes;
+      it.phase = snap.state;
+      it.t0 = performance.now() - snap.elapsed * 1000;  // the forge's clock, not this tab's
+      if (snap.best && !it.best)
+        say(`${label(it)}: first result proven, ${smaller(it, snap.best.size)}`);
+      it.best = snap.best;
+      if (snap.state === "settled" || snap.state === "failed") {
+        es.close();
+        it.es = null;
+        settle(it, snap);
+      }
+      queueRender();
+    };
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) { it.es = null; lost(it); }
+      else { it.link = "lost"; queueRender(); }
+    };
+  }
+
+  async function lost(it) {
+    /* The stream died for good; ask the job itself what is true. */
+    if (it.state !== "forging" || it.es) return;
+    try {
+      const res = await fetch(`/api/jobs/${it.job}`, { cache: "no-store" });
+      if (res.status === 404) {
+        it.retriable = !!it.file;
+        fail(it, "the forge no longer knows this job");
+        return render();
+      }
+      if (res.ok) {
+        const snap = await res.json();
+        if (snap.state === "settled" || snap.state === "failed")
+          return settle(it, snap);
+        return attach(it);
+      }
+    } catch { /* still unreachable; knock again below */ }
+    it.link = "lost";
+    setTimeout(() => lost(it), 4000);
+    render();
+  }
+
+  async function settle(it, snap) {
+    if (snap.state === "failed") {
+      bury(it);
+      fail(it, snap.note || "the search failed");
+      return render(), pump();
+    }
+    try {
+      const res = await fetch(`/api/jobs/${it.job}/result`);
+      if (!res.ok) {
+        bury(it);
+        fail(it, await reason(res));
+        return render(), pump();
+      }
+      const out = await res.blob();
+      it.ms = performance.now() - it.t0;
+      await accept(it, res, out);
+    } catch {
+      /* The answer waits on the bench for an hour; keep knocking. */
+      it.link = "lost";
+      setTimeout(() => lost(it), 4000);
+      return render();
+    }
+    bury(it);
+    render();
+    pump();
+  }
+
+  async function take(it) {
+    /* The best proven so far, taken now: fully judged, floor-cleared —
+       only possibly short of bytes the rest of the search would find. */
+    try {
+      const res = await fetch(`/api/jobs/${it.job}/result`);
+      if (!res.ok || res.status === 204) return;
+      const out = await res.blob();
+      it.ms = performance.now() - it.t0;
+      it.taken = res.headers.get("Forja-State") === "forging";
+      await accept(it, res, out);
+    } catch { return; }
+    bury(it);
+    render();
+    pump();
+  }
+
+  async function accept(it, res, out) {
+    /* Same format out is the contract; the page checks the answer the way
+       it always has, whichever door it came through. */
+    const codec = res.headers.get("Forja-Codec");
+    if (!codec) return fail(it, "the answer carried no receipt — refused");
+    if (!out.size) return fail(it, "the answer was empty — refused");
+    if (out.size > srcSize(it))
+      return fail(it, "the answer was larger than the input — refused");
+    if (codec !== "unchanged" && it.fmt && await sniff(out) !== it.fmt)
+      return fail(it, "the answer changed format — refused");
+    it.out = out;
+    it.codec = codec;
+    if (codec === "unchanged") {
+      it.state = "unchanged";
+      it.note = res.headers.get("Forja-Note") || "";
+      say(`${label(it)} was already its smallest`);
+    } else {
+      it.state = "done";
+      it.quality = res.headers.get("Forja-Quality") || "";
+      const pct = (1 - out.size / srcSize(it)) * 100;
+      say(`${label(it)} forged, ${pct.toFixed(1)}% smaller`);
+    }
+  }
+
+  function holdBack(it, res) {
+    it.state = "held";
+    const wait = 1000 * (parseInt(res.headers.get("Retry-After"), 10) || 30);
+    setTimeout(() => {
+      if (it.state === "held") { it.state = "queued"; pump(); }
+    }, Math.min(wait, 60000));
+  }
+
+  async function forgeLegacy(it) {
+    try {
+      const res = await fetch("/api", { method: "POST", body: it.file });
+      if (res.status === 503) return holdBack(it, res);
+      if (!res.ok) return fail(it, await reason(res));
+      const out = await res.blob();
+      it.ms = performance.now() - it.t0;  // the forge's time, not the browser's
+      await accept(it, res, out);
+    } catch {
+      fail(it, "the forge is not reachable — is the api container up?");
+    } finally {
+      pump();
+    }
+  }
+
+  function fail(it, why) {
     it.state = "failed";
-    it.reason = reason;
-    say(`${it.file.name || "image"} failed: ${reason}`);
+    it.reason = why;
+    say(`${label(it)} failed: ${why}`);
   }
 
   /* --- the store-only zip: images are already compressed; wrapping them
@@ -458,7 +598,8 @@
   function zipNames(rows) {
     const used = new Set(), out = [];
     for (const it of rows) {
-      let name = (it.file.name || `image.${it.fmt}`).replace(/[\\/]/g, "_");
+      let name = ((it.file && it.file.name) || it.name
+                  || `image.${it.fmt}`).replace(/[\\/]/g, "_");
       if (used.has(name)) {
         const dot = name.lastIndexOf(".");
         const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
@@ -550,17 +691,22 @@
   function rowState(it) {
     const s = el("span");
     if (it.state === "queued")
-      s.append(paused ? "held back" : "waiting", ` · ${typical(it)}`);
+      s.append(paused ? "held back" : "waiting");
     else if (it.state === "held")
-      s.append("no free slot — knocking again");
+      s.append("the bench is full — knocking again");
     else if (it.state === "forging") {
       const c = el("span", "", clock(performance.now() - it.t0));
       c.dataset.t0 = it.t0;
-      s.append(c, it.late ? " · longer than typical" : ` · ${typical(it)}`);
+      s.append(c);
+      if (it.phase === "queued") s.append(" · waiting its turn");
+      else if (it.probes) s.append(` · probe ${it.probes}`);
+      if (it.best)
+        s.append(" · ", el("span", "won", `${smaller(it, it.best.size)} so far`));
+      if (it.link) s.append(" · reconnecting");
     } else if (it.state === "done") {
-      const pct = (1 - it.out.size / it.file.size) * 100;
-      s.append(el("span", "won", `−${pct.toFixed(1)}%`),
+      s.append(el("span", "won", smaller(it, it.out.size)),
                " · ", el("span", "out", human(it.out.size)));
+      if (it.taken) s.append(" · taken early");
     } else if (it.state === "unchanged") {
       s.append("unchanged — already its smallest");
       if (it.note) s.title = it.note;
@@ -576,17 +722,20 @@
       b.addEventListener("click", fn);
       return b;
     };
+    if (it.state === "forging" && it.best && it.job)
+      acts.push(mk("take it", () => take(it)));
     if (["done", "unchanged"].includes(it.state)) {
       const a = el("a", "rowact", "download");
       if (!it.outUrl) it.outUrl = URL.createObjectURL(it.out);
       a.href = it.outUrl;
-      a.download = it.file.name || `image.${it.fmt}`;
+      a.download = (it.file && it.file.name) || it.name || `image.${it.fmt}`;
       acts.push(a);
     }
     if (it.state === "failed" && it.retriable)
       acts.push(mk("retry", () => { it.state = "queued"; measure(); pump(); }));
     if (["queued", "failed"].includes(it.state))
       acts.push(mk("✕", () => {
+        bury(it);
         items = items.filter(x => x !== it);
         if (it.outUrl) URL.revokeObjectURL(it.outUrl);
         render();
@@ -605,7 +754,9 @@
     const one = items.length === 1 && ["done", "unchanged"].includes(items[0].state);
     $("#single").hidden = !one;
     $("#queue").hidden = one;
-    $("#fold").hidden = !(one && items[0].state === "done");
+    // The folded proof needs the source bytes, which a job re-adopted
+    // after a reload no longer has on this side of the wire.
+    $("#fold").hidden = !(one && items[0].state === "done" && items[0].file);
     if ($("#fold").hidden && foldUrls.length) closeFold();
     if (one) renderSingle(items[0]);
     else {
@@ -614,8 +765,8 @@
       for (const it of items) {
         const li = el("li", "row");
         li.dataset.state = it.state;
-        const left = el("span", "name", it.file.name || "pasted image");
-        left.append(el("span", "meta", `  ${human(it.file.size)}`));
+        const left = el("span", "name", label(it));
+        left.append(el("span", "meta", `  ${human(srcSize(it))}`));
         const right = el("span", "state");
         right.append(rowState(it), ...rowActs(it));
         li.append(left, right);
@@ -634,7 +785,7 @@
     if (items.some(i => ["queued", "held"].includes(i.state)))
       t.append(" · small files first");
     if (done.length) {
-      const inB = done.reduce((s, i) => s + i.file.size, 0);
+      const inB = done.reduce((s, i) => s + srcSize(i), 0);
       const outB = done.reduce((s, i) => s + i.out.size, 0);
       const right = el("span");
       right.append(`${human(inB)} → ${human(outB)}`);
@@ -648,13 +799,14 @@
   function renderSingle(it) {
     const h = $("#headline");
     if (it.state === "done") {
-      const pct = (1 - it.out.size / it.file.size) * 100;
+      const pct = (1 - it.out.size / srcSize(it)) * 100;
       h.textContent = `−${pct.toFixed(pct < 0.05 ? 3 : 1)}%`;
       h.className = "won";
       $("#receipt").textContent =
-        `${fmtN(it.file.size)} → ${fmtN(it.out.size)} bytes `
-        + `(${(it.out.size / it.file.size * 100).toFixed(1)}%) · ${it.codec}`
-        + (it.quality ? ` · quality ${it.quality}` : "");
+        `${fmtN(srcSize(it))} → ${fmtN(it.out.size)} bytes `
+        + `(${(it.out.size / srcSize(it) * 100).toFixed(1)}%) · ${it.codec}`
+        + (it.quality ? ` · quality ${it.quality}` : "")
+        + (it.taken ? " · taken while forging" : "");
     } else {
       h.textContent = "unchanged.";
       h.className = "";
@@ -678,7 +830,7 @@
       if (!it.outUrl) it.outUrl = URL.createObjectURL(it.out);
       const a = el("a", "prime", `download · ${human(it.out.size)}`);
       a.href = it.outUrl;
-      a.download = it.file.name || `image.${it.fmt}`;
+      a.download = (it.file && it.file.name) || it.name || `image.${it.fmt}`;
       acts.append(a);
     } else if (done.length >= 2) {
       const all = done.length === items.length;
@@ -706,7 +858,9 @@
   }
 
   function renderFoot() {
-    $("#foot").textContent = busy()
+    $("#foot").textContent = busy() && !legacy
+      ? "you can leave — the forge keeps working, and this page finds its jobs again. quality is SSIMULACRA 2 — forja's floor is 75."
+      : busy()
       ? "keep this tab open while it forges. quality is SSIMULACRA 2 — forja's floor is 75."
       : "quality is SSIMULACRA 2 — forja's floor is 75.";
   }
@@ -716,14 +870,6 @@
   ticker = setInterval(() => {
     for (const s of document.querySelectorAll("[data-t0]"))
       s.textContent = clock(performance.now() - Number(s.dataset.t0));
-    let turned = false;
-    for (const it of items)
-      if (it.state === "forging" && !it.late) {
-        const b = band(it);
-        if (b && (performance.now() - it.t0) / 1000 > b[1])
-          it.late = turned = true;
-      }
-    if (turned) render();
   }, 500);
 
   /* The folded proof: decoded only when someone asks for it. */
@@ -736,7 +882,7 @@
   $("#folddetails").addEventListener("toggle", async e => {
     if (!e.target.open || foldUrls.length) return;
     const it = items[0];
-    if (!it || it.state !== "done") return;
+    if (!it || it.state !== "done" || !it.file) return;
     const src = URL.createObjectURL(it.file);
     const out = URL.createObjectURL(it.out);
     foldUrls = [src, out];
@@ -786,8 +932,23 @@
     }
   });
   addEventListener("beforeunload", e => {
-    if (busy()) { e.preventDefault(); e.returnValue = ""; }
+    // Only the old single-breath door loses work with the tab; a job
+    // burns on without anyone watching.
+    if (legacy && busy()) { e.preventDefault(); e.returnValue = ""; }
   });
+
+  /* Jobs outlive pages: whatever this browser left in the fire, pick it
+     back up and watch it land. */
+  for (const [id, meta] of Object.entries(stored())) {
+    items.push({ id: ++seq, file: null, name: meta.name, size: meta.size,
+                 fmt: meta.fmt, state: "forging", reason: "", retriable: false,
+                 mp: null, t0: performance.now(), ms: 0, out: null,
+                 outUrl: null, codec: "", quality: "", note: "",
+                 job: id, es: null, probes: 0, best: null, phase: "",
+                 link: "", taken: false });
+    attach(items[items.length - 1]);
+  }
+  if (items.length) render();
 </script>
 </body>
 </html>
