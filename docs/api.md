@@ -61,7 +61,7 @@ hour to be collected, then the sweep reclaims it.
 Discovery, not configuration — what a client needs to pace itself:
 
 ```json
-{"forja": "0.2.0", "jobs": 2, "byte_line": 67108864, "pixel_line": 64000000,
+{"forja": "0.2.1", "jobs": 2, "byte_line": 67108864, "pixel_line": 64000000,
  "doors": ["/", "/jobs"]}
 ```
 

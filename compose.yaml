@@ -18,13 +18,20 @@
 #   FORJA_WORK=.          what the MCP door may reach, mounted at /work
 
 services:
+  # Every service is named for its published image and still buildable from
+  # source: compose uses an image that is already here, builds it under that
+  # name when it is not, and `docker compose pull` fetches what CI published
+  # for the latest release — the same recipes, from the same pinned sources,
+  # after they answered for all four formats. All three are named, not just
+  # the core: a half-published stack turns `pull` into an error for anyone
+  # running the page or the API, which is most people.
   core:
-    image: forja
+    image: ghcr.io/anfreire/forja:latest
     build: .
     scale: 0
 
   api:
-    image: forja-api
+    image: ghcr.io/anfreire/forja-api:latest
     profiles: [api, web]
     build:
       context: .
@@ -38,7 +45,7 @@ services:
       - "${FORJA_BIND:-127.0.0.1}:8000:8000"
 
   mcp:
-    image: forja-api
+    image: ghcr.io/anfreire/forja-api:latest
     profiles: [mcp]
     build:
       context: .
@@ -55,7 +62,7 @@ services:
       - ${FORJA_WORK:-.}:/work
 
   web:
-    image: forja-web
+    image: ghcr.io/anfreire/forja-web:latest
     profiles: [web]
     build:
       context: .

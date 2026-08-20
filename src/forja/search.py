@@ -97,6 +97,39 @@ from .source import Source
 #: stand, not because it went unexamined.
 FLOOR = 75.0
 
+#: The score at or above which an encoding is treated as the original itself.
+#: The metric's own top is 100 and it is reached by identity; the hair below
+#: it absorbs the arithmetic, not a visible difference. `refine` has always
+#: used this number to know when there is nothing left to refine towards.
+INTACT = 99.99
+
+#: How much more the tool will pay to hand back the original rather than a
+#: copy of it.
+#:
+#: The join already prefers the pixel-exact encoding at *equal* bytes, on the
+#: grounds that a tie a scheduler resolves is output that depends on
+#: scheduling. This says the preference does not switch off the instant the
+#: bytes stop being exactly equal: an encoding that keeps every pixel is
+#: worth a few percent over one that throws some away.
+#:
+#: It is a trade and not a gain — bytes bought with quality — so it is priced.
+#: Replayed over the archive's cached sweep — rungs only, so these are the
+#: replay's own pairs and not the shipped build's — 5% costs 1.00017x of the
+#: corpus and changes two images of 143: `png/palette_indexed_8bit_pixel_art`
+#: ships 146,821 bytes intact instead of 139,843 at 85.68, and
+#: `avif/progressive_3layer_three_resolutions` 64,920 instead of 62,235 at
+#: 75.00. One of the two turns a loss against the rival into a win; the other
+#: was already losing on bytes and still is.
+#:
+#: The number is small because what it buys is rare, and it sits in a gap
+#: rather than on an edge: across the corpus the premium a pixel-exact
+#: candidate asks for is 1.043x, 1.050x, then nothing until 1.148x. Any
+#: value from 5% to 14% selects exactly these two images. Widening it is a
+#: bigger trade and a different decision — 20% takes two more at 1.004x of
+#: the corpus, 30% three more at the same price.
+#: `runs/aim-20260820/aim.py` prices the whole dial.
+SLACK = 0.05
+
 #: The suffix a scout lane wears. A fact about the lane's name because the
 #: name is what reaches the watcher's receipts, and an early candidate that
 #: came from a cheap-effort encode should say so.
@@ -563,7 +596,7 @@ class Search:
         its brackets from costing anything at all.
         """
         best = walked.candidate
-        if (codec.exact or not codec.refine or best.quality >= 99.99
+        if (codec.exact or not codec.refine or best.quality >= INTACT
                 or walked.below is None):
             return best
         setting = codec.setting or (lambda knob: knob)
@@ -706,6 +739,11 @@ def _chosen(data: bytes, work: Path,
     best: Walked | None = None
     winner: codec_mod.Codec | None = None
     key: tuple | None = None
+    #: Every lane that came back holding the original itself, by the same key
+    #: the join ranks on. Collected here because this is the only place all
+    #: the lanes' answers exist at once, and `SLACK` needs the cheapest of
+    #: them whether or not it won.
+    intact: list[tuple[tuple, Candidate]] = []
     for codec, (walked, spent, timed_out) in zip(ordered, ran):
         if timed_out and not search._stopped():
             # The lanes are done and the machine is quiet: the one that hit
@@ -717,6 +755,8 @@ def _chosen(data: bytes, work: Path,
         if walked is None:
             continue
         k = (walked.candidate.size, not codec.exact, order[codec.name])
+        if walked.candidate.quality >= INTACT:
+            intact.append((k, walked.candidate))
         if key is None or k < key:
             key, best, winner = k, walked, codec
 
@@ -732,6 +772,17 @@ def _chosen(data: bytes, work: Path,
                          "nothing smaller was good enough",
                          search.probes, search.scouted)
     chosen = search.refine(best, winner)
+    # A copy that won by a few bytes loses to the original itself. The join
+    # ranks on size and breaks its ties toward the pixel-exact codec; this is
+    # that same preference, holding for a little past the tie instead of
+    # switching off the moment the counts stop matching exactly. Applied to
+    # the refined winner rather than the walk's, so the slack is measured
+    # against the bytes that would actually have shipped — the tighter of the
+    # two readings, and the one the price in `SLACK` was measured at.
+    if chosen.quality < INTACT and intact:
+        kept = min(intact, key=lambda p: p[0])[1]
+        if kept.size <= chosen.size * (1 + SLACK):
+            chosen = kept
     # The winner, and only the winner, gets one deep repack: pixel-identical
     # by verification, smaller or discarded, so it can only shave bytes off
     # what already won. Per-rung it was priced and declined (4.1× the rung

@@ -4,11 +4,12 @@
 and the loss is not worth noticing.
 
 Give it a PNG, JPEG, WebP or AVIF. It searches real encoders — mozjpeg,
-cjpegli, libwebp, aom, oxipng, pngquant — for the smallest bytes that still
-clear a fixed quality floor, judged by SSIMULACRA 2 through a colour-managed
-pipeline. No quality knobs, nothing to tune. The result is never larger and
-never below the floor, and when nothing wins the image comes back untouched.
-It runs entirely on your machine; no image leaves it.
+cjpegli, libwebp, aom, oxipng, pngquant, ect — for the smallest bytes that
+still clear a fixed quality floor, judged by SSIMULACRA 2 through a
+colour-managed pipeline. No quality knobs, nothing to tune. The result is
+never larger and never below the floor, and when nothing wins the image
+comes back untouched — an animation it cannot rewrite faithfully says so
+and comes back whole. It runs entirely on your machine; no image leaves it.
 
 ![one image, forged](docs/assets/single.png)
 
@@ -19,19 +20,26 @@ above at 6 KB and 36 KB.
 
 ## The receipt
 
-149 images; [tinify](https://tinypng.com)'s output and forja's judged by
-the same colour-managed SSIMULACRA 2:
+437 images, 541.54 MB; [tinify](https://tinypng.com)'s output and forja's
+judged by the same colour-managed SSIMULACRA 2, against the same original:
 
-|                              |        forja |     tinify |
-| ---------------------------- | -----------: | ---------: |
-| corpus shipped at            |    **28.1%** |      30.2% |
-| median quality               |     **75.3** |       74.6 |
-| shipped below the floor (75) | **0** of 149 |  76 of 145 |
+|                              |        forja |      tinify |
+| ---------------------------- | -----------: | ----------: |
+| corpus shipped at            |    **26.0%** |       28.4% |
+| median quality               |     **75.4** |        75.2 |
+| shipped below the floor (75) | **0** of 409 | 196 of 396 |
 
-The four tinify outputs missing from its count could not be judged at
-all: three came back with mismatched geometry, one undecodable. At
-matched quality, forja's files are **87.7%** of tinify's bytes (median
-image 91.0%).
+140.74 MB against their 153.67 MB. Half of what tinify ships here is below
+the floor forja keeps; forja is under it on nothing.
+
+Two images are excluded from both sides — libavif renders neither to RGB, so
+neither tool can be judged on them. 39 more of tinify's outputs cannot be
+judged at all, almost every one under 8×8, which SSIMULACRA 2 refuses; they
+stay in the byte totals and out of the quality rows.
+
+Measured on the image this release tags, with the search's own score and an
+independent judge agreeing on 392 of 392 files at a median of +0.000. The
+run, its harness and its receipts are in [`runs/v0.2.1-board/`](runs/v0.2.1-board/).
 
 ## Try it
 
@@ -46,7 +54,9 @@ proven so far — and that best is yours to take at any moment, fully judged
 and above the floor. Close the tab, sleep the laptop, lose the Wi-Fi: the
 forge keeps working, and the page picks its jobs back up when you return.
 The first build compiles every encoder from pinned source and takes a
-while; it happens once.
+while; it happens once. `docker compose pull` skips it entirely from a
+release, fetching the images CI published after they proved they still
+compress.
 
 The other doors, each opt-in:
 

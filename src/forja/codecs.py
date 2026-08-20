@@ -791,17 +791,6 @@ def _png_smoothed(src: Source, knob: int, out: Path, work: Path) -> bool:
     return True
 
 
-#: What `png_pack` will hand to ECT, and with which search depth. The joint
-#: palette-order × filter × zopfli search is where the bytes are — measured
-#: −3.9% on the smoothed screenshot against oxipng's own max — but it costs
-#: minutes, so the deep search is reserved for files small enough to finish
-#: and everything larger gets the plain pass. Pure clock governance, like
-#: `avif_speed` and `_oxipng`'s levels; the thresholds decide nothing about
-#: quality because the pass is kept only when pixel-identical and smaller.
-_PACK_DEEP = 512_000
-_PACK_MOST = 2_000_000
-
-
 def png_pack(path: Path, work: Path) -> bool:
     """One ECT pass over the PNG that is about to ship. Kept three-ways safe:
     only if it is smaller, only if ImageMagick decodes both files to the very
@@ -813,10 +802,27 @@ def png_pack(path: Path, work: Path) -> bool:
     declined it; the winner-only pass keeps the gain a search can bank
     (−1.3% to −3.9% on the probe files) without buying every rung a slower
     clock.
+
+    `-9` and nothing else. ECT's joint palette-order search (`--pal_sort`)
+    reads like the flag for this job and is not: measured against `-9` alone
+    it bought 354 bytes of 307,136 on the screenshot — 0.1% — for three
+    times the clock, and on a 690 KB line drawing it had not finished in
+    300 seconds. `-9` by itself is affordable at any size the corpus holds
+    (17.9 s at 8.8 MP, 93.9 s at 67.4 MP) and is where the bytes actually
+    are, up to 5.27% on the largest of them. So there is no size tier here
+    and no file too big to offer: cost tracks pixels, `-9` tracks pixels
+    gently, and the encoder line is a net that measurement says will not be
+    reached rather than a budget the pass is expected to spend.
+
+    A pass that does hit that line is not an error and must never become
+    one: this runs after the winner is chosen, so the only honest answer to
+    running out of clock is to ship the winner unpacked. `compress` promises
+    it does not raise, and a `Timeout` escaping here broke that promise on
+    three corpus PNGs before it was caught.
     """
-    size = path.stat().st_size
-    if size > _PACK_MOST or shutil.which("ect") is None:
+    if shutil.which("ect") is None:
         return False
+    size = path.stat().st_size
     before = path.read_bytes()
     head = palette.ihdr(before)
     if head is None:
@@ -824,8 +830,10 @@ def png_pack(path: Path, work: Path) -> bool:
     work.mkdir(parents=True, exist_ok=True)
     packed = work / "packed.png"
     packed.write_bytes(before)
-    cmd = ["ect", "-9", "--pal_sort=120"] if size <= _PACK_DEEP else ["ect", "-9"]
-    if not _sh(cmd + [str(packed)]):
+    try:
+        if not _sh(["ect", "-9", str(packed)]):
+            return False
+    except Timeout:
         return False
     if packed.stat().st_size >= size:
         return False

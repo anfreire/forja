@@ -1,0 +1,113 @@
+# Build the image, prove it still compresses, and publish it on a tag.
+#
+# The smoke job is the point. A build proves the encoders compiled; it does
+# not prove the product works, and the two have already diverged here — a
+# frame parser that grew a return value left every JPEG coming back unchanged
+# while the build stayed green. So the image is built once and then asked to
+# compress something in each of its four formats.
+#
+# The corpus board is deliberately not here: 437 pairs is tens of hours, it
+# needs a corpus this repository does not carry, and it answers a different
+# question. This answers "does it still work", once, in about a minute.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Every encoder is pinned by version or commit, so these layers are
+      # stable across runs and only the source copy at the end rebuilds. Cold,
+      # the toolchain takes tens of minutes on a hosted runner; cached, a
+      # normal push is a couple of minutes.
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: forja:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Prove it still compresses
+        run: |
+          docker run --rm -v "$PWD/test:/test:ro" \
+            --entrypoint /opt/forja/bin/python forja:ci /test/smoke.py
+
+      # The served door is a second product with its own entry point, and the
+      # version it reports is the one people read: a release that ships the
+      # bump everywhere but here is a release that lies about itself.
+      - name: Prove the served door answers
+        run: |
+          docker build -t forja-api:ci -f Dockerfile.api \
+            --build-context forja=docker-image://forja:ci .
+          docker run -d --rm --name forja-api -p 8000:8000 forja-api:ci
+          for _ in $(seq 30); do
+            curl -fsS --max-time 2 http://127.0.0.1:8000/ >/dev/null && break
+            sleep 1
+          done
+          answer=$(curl -fsS --max-time 5 http://127.0.0.1:8000/)
+          echo "$answer"
+          docker stop forja-api
+          version=$(grep -oP '__version__ = "\K[^"]+' src/forja/__init__.py)
+          echo "$answer" | grep -q "\"forja\": \"$version\"" \
+            || { echo "the door reports something other than $version"; exit 1; }
+
+      # A tag is the only thing that publishes. What people pull is therefore
+      # an image that answered the questions above, never one that merely
+      # built.
+      - name: Log in to the registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # All three, because the stack is three images and a half-published one
+      # makes `docker compose pull` an error for everyone running the page or
+      # the API. The core carries the encoders; the API is that core plus the
+      # MCP SDK, so it is built against the very image the smoke test just
+      # answered for; the page is nginx and two files and shares almost every
+      # layer with upstream. Publishing all three costs little beyond the
+      # core, since the registry stores the shared layers once.
+      - name: Publish the core
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+
+      - name: Publish the served door and the page
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for target in api web; do
+            docker build -f "Dockerfile.$target" \
+              --build-context forja=docker-image://forja:ci \
+              -t "${IMAGE}-${target}:${{ github.ref_name }}" \
+              -t "${IMAGE}-${target}:latest" .
+            docker push "${IMAGE}-${target}:${{ github.ref_name }}"
+            docker push "${IMAGE}-${target}:latest"
+          done
